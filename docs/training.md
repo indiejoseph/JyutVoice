@@ -15,11 +15,27 @@ Three stages, in this order, each frozen before the next:
 Then `python scripts/export_onnx.py` (configs/export_onnx.yaml names these three files). `checkpoints_yue_en_flowdp_t2/` is a variant with the teacher rows listed twice; it did not fix
 pacing and was not adopted (it can be deleted, with the maintainer's consent). `checkpoints/init/yue_nobert_epoch009.ckpt` is the Cantonese-only encoder and the "before" baseline.
 
+**Variant with the zoengjyutgaai corpus (2026-10-24; evaluated, not deployed).** Stages 2 and 3 redone with the same frozen encoder and the 63,810 zoengjyutgaai clips (137.0 h, see Data)
+added; two mixes were trained on one H100 each with the job scripts in `scripts/genkai/` (`zjg_env.sh` sets up a work tree, `zjg_smoke.sh` / `zjg_build.sh` build the rows, `zjg_dp.sh`,
+`zjg_caches.sh`, `zjg_prosody.sh` train; `render_config.py` fills `configs/yue_en_zjg_flowdp.yaml`; `zjg_shards.py` picks every k-th shard):
+
+| mix | stage 2 (flow sampler, 20 epochs) | stage 3 (ProsodyCFM, 60 epochs, EMA) |
+|---|---|---|
+| `full` | teacher x1, MCE x2, all zoengjyutgaai shards (69% of the rows); 5,473 steps per epoch, about 7 min per epoch; best epoch 19, val 1.4509 | caches teacher x1, MCE x2, corpus x2, the four zoengjyutgaai parts x1 each (108,843 rows per epoch, about 110 s per epoch); val 0.1943 |
+| `bal` | the same with every other zoengjyutgaai shard (53% of the rows), 3,591 steps per epoch, about 5 min per epoch; best epoch 19, val 1.4705 | teacher x1, MCE x2, corpus x2, two zoengjyutgaai parts x1 each, about 80 s per epoch; val 0.1948 |
+
+Validation losses are over each mix's own validation rows, so they cannot be compared between mixes. The caches for stage 3 are the rows of each source encoded by the frozen encoder
+(the four zoengjyutgaai parts are interleaved shards, ~32.5 h each). Results against the deployed model are in [evaluation.md](evaluation.md): the `full` pair is the only candidate,
+and, with the reference clip of that test, it needed `length_scale` about 1.25 (its pace relative to the deployed model depends on the voice, see evaluation.md). The `full` pair was copied to `checkpoints/zjg_full/`, exported to `onnx_models_zjg_full/` and is what the API serves since 2026-10-24 (set C in [checkpoints.md](checkpoints.md)); `onnx_models/` still holds set B.
+
 The earlier **Cantonese-only best** (`checkpoints/best/`, see its README) used: encoder `checkpoints_yue_nobert` epoch 9 (no BERT, blanks kept; trained on the 260k-row Cantonese
 corpus) + flow sampler `teacher_flowdp.yaml` epoch 19 + ProsodyCFM "mix1" (20,000 corpus rows + 5,381 teacher rows, noise 0.5). `configs/teacher_flowdp.yaml` is its recipe.
 
 Why this order: ProsodyCFM and the sampler both consume the encoder's states, so any encoder retrain invalidates both (and the ProsodyCFM caches); caches do not depend on the
 sampler, so the two can train in parallel.
+
+The semantic-prosody branch adds an optional fourth stage (`train_prosody_cfm.py --semantic`, with its own cache builder and an LLM labelling script); it is described in
+[semantic-prosody.md](semantic-prosody.md) and is not part of the recipe above.
 
 ## Data
 
@@ -56,6 +72,16 @@ A Hugging Face `datasets` directory (or a glob of shard directories) with column
   re-transcribes every clip, `scripts/build_mce_dataset.py plan` keeps clips whose CER between the normalised reference and the normalised ASR transcript is <= 0.10 (and 2-30 s,
   valid text), `build` writes shards, `verify` checks them. Result: 11,193 clips / 27.6 h, 10,707 with English (46,677 English words). Training text = the segmented ASR
   transcript. **The corpus card has no license: internal use only.**
+- **zoengjyutgaai** (`CanCLID/zoengjyutgaai`, **CC0**: 張悦楷 telling 三國演義, 水滸傳, 鹿鼎記 and a Mao Zedong biography; 116,587 clips, 188 h, 48 kHz opus in parquet, **one voice actor**):
+  `scripts/build_zjg_dataset.py` (`download` / `plan` / `build` / `verify`, worker in `jyutvoice/data/zjg_build.py`). `plan` keeps clips of 5 to 25 s (`--min-dur`, `--max-dur`),
+  normalises the text (the text processor when WeTextProcessing is installed, otherwise OpenCC s2hk alone: the transcripts are Traditional hanzi with the numbers written out), requires
+  Chinese characters and full-width marks only, and cuts the text into words with pydips. Result: 63,810 clips / 137.0 h / 509 episodes (51,655 clips outside 5-25 s, 1,122 dropped for
+  a character the front end does not know, all CJK Extension-B Cantonese characters such as 𠾴). The transcripts are the subtitle text and were **not** checked against an ASR
+  transcript (the speaking-rate spread, 2.1 to 5.0 characters/s between the 1st and 99th percentile, shows no sign of mismatched transcripts; the slowest clips are real interjections
+  such as `啊？啊？啊——誒！`). `build` writes the usual row plus the `silence` flags (so no `add_silence_column.py` pass) and an `episode` column, with the same CPU feature extraction as
+  MCE (about 0.13 s of one core per second of audio; 24 kHz audio comes straight from the 48 kHz source). **Because it is one speaker, every row has nearly the same x-vector:** a model
+  trained mostly on it can tie the storytelling style to that x-vector instead of to the text, and the style then does not reach other voices. Mix it with other speakers' rows, watch
+  its share, and render with other voices to see whether anything transfers.
 - **Teacher rows**: `scripts/teacher_gen.py` runs the user's Cantonese-fine-tuned CosyVoice2 LLM over a pool of sentences (`scripts/build_teacher_pool.py` makes the pool) and
   writes **speech tokens only**; `scripts/teacher_rows.py` turns them into rows (text + `decoder_h` of the teacher's tokens, no audio, `silence` from the probe).
   Pitfalls: the `hit_max` runaway guard (speech tokens > 8 x text tokens) is too tight for English; sentences the teacher misreads (12.5% of syllables on disfluent ASR text)
@@ -79,6 +105,7 @@ All are `hyperpyyaml`. **Absolute paths inside (datasets, checkpoints, output di
 | `synth_flowdp.yaml` | inference model definition (full decoder + flow sampler) for `scripts/synth_compare.py` and `scripts/export_onnx.py` |
 | `export_onnx.yaml` | defaults of `scripts/export_onnx.py` (checkpoint, ProsodyCFM weights, `max_tokens`, `euler_steps`, `atol`) |
 | `onnx_infer.yaml` | only the frozen decoder and HiFT, for `infer_onnx.py` and the API |
+| `yue_en_zjg_flowdp.yaml` | **template** of stage 2 with the zoengjyutgaai rows added; `scripts/genkai/render_config.py` fills its `@FIELDS@` (work-tree root, output directory, dataset list with repeats, epochs); the job scripts in `scripts/genkai/` (PJM) build, cache and train |
 | `teacher_flowdp.yaml` | recipe of the Cantonese-only sampler; `teacher_flowdp_masked_cpu.yaml` is its CPU variant with particle masking |
 | `yue_encoder_nobert.yaml` | the Cantonese-only encoder fine-tune (the baseline of every later comparison) |
 | `base.yaml`, `encoder_only.yaml`, `sd3_encoder.yaml`, `yue_encoder.yaml` | earlier encoder/regression-duration trainings (some with BERT) |
@@ -110,3 +137,6 @@ except the legacy SLP config).
 
 Checkpoint directories `checkpoints_*` and `checkpoints/` are git-ignored; keep the best epoch of each stage only if the maintainer asks you to clean up, and **never delete without
 confirmation**. After any encoder retrain, the sampler, the ProsodyCFM caches and ProsodyCFM weights are all obsolete.
+
+The last known-good sets (Cantonese-only best in `checkpoints/best/`, English-capable pipeline in `checkpoints/best_en/`) are listed with checksums and the way back in
+[checkpoints.md](checkpoints.md); do not overwrite those directories.

@@ -25,8 +25,11 @@ are never trained. The voice comes from the x-vector of a reference clip. Everyt
 | [architecture.md](architecture.md) | you need the model, the tensors, the code map |
 | [text-frontend.md](text-frontend.md) | you touch text normalisation, segmentation, g2p, English, code-mixing, punctuation |
 | [training.md](training.md) | you train anything, build data, or need to know what the checkpoints are |
-| [inference-and-api.md](inference-and-api.md) | you export ONNX, run `infer_onnx.py`, or run/change the HTTP API and its Docker image |
+| [inference-and-api.md](inference-and-api.md) | you export ONNX, run `infer_onnx.py`, run/change the HTTP API and its Docker image, or want working SSML requests (pauses, speed, volume, pronunciation) with measured results |
+| [../api/API.md](../api/API.md) | you write a client for the HTTP API: fields, Jyutping input, `/v1/text/jyutping`, streaming, errors, limits |
+| [checkpoints.md](checkpoints.md) | you need the last known-good weights (checksums, recipes) or want to switch back after an experiment |
 | [evaluation.md](evaluation.md) | you need to judge a change: which metrics exist, what each can and cannot tell |
+| [semantic-prosody.md](semantic-prosody.md) | you work on making prosody follow the meaning of the text (branch `semantic-prosody`): LLM word labels, measured per-word energy / pitch / stretch / pause, the semantic stream, control channels |
 | [decisions-and-known-issues.md](decisions-and-known-issues.md) | **before proposing anything**: decisions already taken, negative results, known problems, gotchas |
 
 ## Status (state on 2026-10-21; `git log` is the authority for code)
@@ -61,7 +64,7 @@ segmenter (`pydips`), the WeTextProcessing fork and the English g2p's NLTK data 
 gotchas are in [decisions-and-known-issues.md](decisions-and-known-issues.md).
 
 ```bash
-python -m pytest tests --deselect tests/test_number_utils.py -q -p no:warnings   # 279 pass, 16 skip on a machine without pydips
+python -m pytest tests --deselect tests/test_number_utils.py -q -p no:warnings   # 279 pass, 16 skip on `prosody-cfm`; the semantic-prosody branch adds about 130 tests
 ```
 
 `tests/test_number_utils.py` has 11 stale expectations ("3 dollars" vs spelled-out words) that fail identically on a clean checkout; they are known and left alone.

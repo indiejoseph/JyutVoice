@@ -48,6 +48,39 @@ So the English work costs about +0.8-1.0 point of *adjusted* Cantonese SER (abou
 within 20%. Teacher renders themselves misread about 11-12% of syllables on these disfluent ASR sentences (it picks its own readings), so teacher SER is not comparable.
 ONNX-path check (24 mixed sentences x 2 voices): English words 97%, CER 2.4%, controls 4.2% (PyTorch path 97% / 1.8% / 4.2%).
 
+### Trained with the zoengjyutgaai storytelling corpus (2026-10-24; evaluated, not deployed)
+
+In this section "deployed" means set B, which the API served until 2026-10-24 (the `full` pair has been served since, see [checkpoints.md](checkpoints.md)). Same 60 sentences, same reference clip, same seeds, PyTorch CPU path (`full` = stage 2 and stage 3 trained with all 63,810 zoengjyutgaai clips, `bal` = with half of them; recipe in
+[training.md](training.md)). Compare rows **at the same pace** (syllables per second), because a faster render makes more recogniser errors on its own:
+
+| sampler | ProsodyCFM | `--length-scale` | SER | adjusted | referee-agreed | syllables/s | length ratio | within 20% |
+|---|---|---|---|---|---|---|---|---|
+| deployed (018) | deployed | 1.1 | 5.52% | 4.30% | 2.18% | 4.23 | 0.992 | 97% |
+| deployed (018) | `full` | 1.1 | 5.36% | 3.98% | 2.04% | 4.23 | 0.992 | 97% |
+| `full` | deployed | 1.1 | 6.26% | 5.08% | 2.97% | 4.84 | 0.861 | 83% |
+| `full` | deployed | 1.25 | 4.87% | 3.60% | 1.81% | 4.26 | 0.978 | 97% |
+| `full` | `full` | 1.1 | 5.93% | 4.79% | 2.65% | 4.84 | 0.861 | 83% |
+| **`full`** | **`full`** | **1.25** | **4.71%** | **3.48%** | **1.67%** | 4.26 | 0.978 | 97% |
+| `bal` | deployed | 1.1 | 5.32% | 4.05% | 2.09% | 4.33 | 0.969 | 97% |
+| `bal` | `bal` | 1.1 | 5.81% | 4.59% | 2.46% | 4.33 | 0.969 | 97% |
+
+Code-mixed set (24 sentences x 2 voices, `eval_mixed_asr.py`; English words recognised / Chinese CER / controls CER): deployed at 1.0 97% / 1.8% / 4.2%, deployed at 1.1 97% / 1.8% / 4.2%,
+`full` pair at 1.0 97% / 1.6% / 4.2%, **`full` pair at 1.25 99% / 1.0% / 4.2%**, `bal` pair at 1.0 96% / 2.3% / 4.2%. Pitch (`f0_stats.py`, same voice): spread 3.95 (deployed) vs 4.06
+(`full`, 1.25) semitones, phrase decline 3.00 vs 3.22, reset 2.50 vs 2.63, liveliness 0.12 both; pauses >= 0.15 s per clip 1.33 vs 1.65, >= 0.3 s 0.23 both (the teacher: 0.73 and 0.10, so both students pause more than the teacher on this conversational text, `full` more than deployed; possibly the storytelling pausing leaking in).
+
+Reading it: with this reference clip (clip 1) and these conversational sentences the `full` sampler speaks **about 14% faster** than the deployed one at the same `length-scale`; at a length
+scale of 1.25 it matches the teacher's pace and then scores 0.8 points better on adjusted SER than the deployed model (about 18 syllables of 2,154; single renders, and run-to-run noise is about 5 syllables) and as well as the Cantonese-only best (3.48% / 1.53%). Most of the gain comes from
+the **sampler**, not the ProsodyCFM (deployed sampler + new ProsodyCFM: 3.98% against 4.30%, within noise). The `bal` pair is not better than the deployed one. **None of this says the
+storytelling style helps naturalness, sentiment, or other voices**: those are judged by ear (a blind page of 5 voices x 18 sentences was built for that, 2026-10-24). A model trained mostly
+on one speaker can tie the style to that speaker's x-vector.
+
+**The pace difference is not general: it depends on the reference clip.** The API takes only the clip's x-vector, and that vector feeds the encoder, the duration sampler and ProsodyCFM, so the
+clip is a prosody control as well as the voice. Same text, same seed, only the clip changed: the deployed model's mean length over 18 sentences is 5.00 s for the actor's clip a and 6.56 s for
+Common Voice lower voice 1 (31% apart); the `full`/deployed length ratio at the same length scale is 0.99 over five voices, but 0.88 for lower voice 1, 0.96 to 1.02 for the two higher voices and
+actor clip b, and 1.18 for actor clip a. So a `length_scale` of 1.25 is right for clip 1 only. With a fixed x-vector (the same clip, text and seed) every voice gets the same durations: in a style
+swap test (the actor's clip b in the acoustic stages, a target voice in the decoder) all four target voices came out the same length. The same swap shows that the decoder's voice leaks:
+CAMPPlus similarity of the render to the target's own clip falls and to the actor's clip rises (see [decisions-and-known-issues.md](decisions-and-known-issues.md)).
+
 ## Pitfalls that have already cost time
 
 - **Compare like with like.** An early listening page rendered the student with one speaker and no decoder prompt while the teacher used four prompt voices: they were never in the same voice.

@@ -11,6 +11,10 @@ raw sentence
   4. blank interspersing token 0 between all tokens (done by the datamodule, onnx_synth.text_tokens, and synthesise callers)
 ```
 
+**SSML comes before all of this, and only in the API.** `jyutvoice/text/ssml.py` parses an SSML document into runs of speech (with a rate and a volume) and pauses; each run is then a "raw sentence" for the steps above, so the
+markup never reaches normalisation or g2p, and a plain text without SSML is exactly the old path. `<phoneme alphabet="jyutping">` and `<say-as interpret-as="digits|telephone">` are rewritten to typed Jyutping syllables
+(see "Jyutping typed into the text" below), not to a new g2p mechanism, so they use the same `jyutping=True` path as typed syllables. What the elements do and refuse: [../api/API.md](../api/API.md#ssml-pauses-speed-volume-pronunciation).
+
 **Normalisation must see raw, unsegmented text.** Spaces break its date/time/number patterns (`2024 年 10 月` -> cardinal, `3 : 30` -> ratio). So: normalise, then segment, then g2p.
 Never reuse a segmenter that strips spaces for code-mixed text (it glues English words together).
 
@@ -39,7 +43,10 @@ readings: a stand-in that makes every character its own word biased an earlier s
 
 - `g2p.py`: ToJyutping readings -> initial / final / tone phones with `word2ph`, `word_pos`, `syllable_pos`.
 - `colloquial.py`: corrections of the literary readings ToJyutping returns for very common colloquial characters (房, 聲, 年, 到, 咪, 使 ...). Each rule fires only when the current
-  reading is the default it was written to replace. Effect with the real segmenter is small (0.16% of teacher syllables, 0.5% of real-speech syllables).
+  reading is the default it was written to replace. Effect with the real segmenter is small (0.16% of teacher syllables, 0.5% of real-speech syllables). One rule fixes a dictionary
+  entry rather than a colloquial reading: ToJyutping reads 六 luk1 inside the words 二六 and 四六 (so 2026年 came out as `ji6 ling4 ji6 luk1 nin4`); 六 is luk6 in every dictionary, and the
+  rule turns luk1 into luk6. Checked: over the 2,415 characters of HKCanCor, and over numeral strings up to 3 long, numeral + unit pairs and every four-digit year, no other context of 六
+  or of any numeral differs from its single-character reading.
 - `readings.py` + `scripts/correct_readings.py`: per-character overrides mined from Jyutping recognisers (a correction needs >= 2 of 3 models to agree, a corpus filter, and not
   undoing a colloquial rule). Only a handful of characters survive (誒 ei6->e6, 國 gwok3->gok3, 到, 呢, 市, 樓). Wired through the dataset's `phone` column; the expected gain is small.
 - Many "errors" of the TTS in ASR scoring are really g2p choices that neither the teacher nor the model render (樓 lau2, 劉, 呢 ni1 vs nei1, n/l merger). Score with the
@@ -61,6 +68,20 @@ readings: a stand-in that makes every character its own word biased an earlier s
   `averaged_perceptron_tagger`, `averaged_perceptron_tagger_eng`). Run from the repository root.
 - `cleaners.replace_punctuation` for pure Chinese text keeps only CJK and punctuation. Latin text in a Chinese sentence goes through the code-mixed path; `lang="en"` text is English only.
   The TextMelDataModule's `get_dur_weight` returns all ones for rows with Latin letters (English words have one `word2ph` entry per word, not per character).
+
+## Jyutping typed into the text, and text to Jyutping
+
+- `text/jyutping_input.py` (pure): `is_syllable` (initial + final from the Jyutping inventory, tone 1-6, 1/3/6 on stop finals), `split_runs` (text -> text runs and runs of syllables; a syllable stands
+  alone: not inside `wi-fi6`, `nei5x`, `5nei5`), `jyutping_g2p` (the same initial / nucleus / coda phones the Cantonese g2p makes, every syllable a one-character word, language Cantonese).
+- Opt-in: `clean_text(..., jyutping=True)` / `text_to_sequence` / `onnx_synth.text_tokens` / `onnx_infer.prepare_text(..., jyutping=True)`. Text runs go through `clean_text` one by one, so whether a run is
+  code-mixed is decided per run, not per sentence (a bare number between English words is read in English only inside one run). With no syllable in the text the result is exactly the old one
+  (tested), which is why training and the data builders are unaffected. The API turns it on by default (`input_type: auto`).
+- Romanised slang without tone digits (`SLANG_JYUTPING` in `jyutping_input.py`: `kam` -> `kem5`, `hea` -> `he3`) is rewritten to its syllable before the split, so it reads as Cantonese
+  instead of English. Whole words only, any capitalisation (`headache`, `kamui`, already-toned `kam5` untouched); hyphen-joined repeats split (`hea-hea` -> `he3 he3`). Applies on the
+  `jyutping=True` path and in `text_readings`, so `/v1/text/jyutping` shows the same tokens the TTS is given.
+- `text/jyutping_output.py`: the readings of a prepared text, read off the phones `clean_text` makes (so they are the model's own: ToJyutping, colloquial corrections, overrides) and aligned to the text with
+  `text/units.py` (`unit_strings`, moved here from `jyutvoice/prosody/units.py`, which re-exports it). English words come back as words. The API's `/v1/text/jyutping` is a thin wrapper.
+- Readings depend on the segmentation: pydips cuts `開會` into `開 會` in some contexts and the single-character reading of 會 is `wui5`, not `wui2`; that is what the TTS would say too.
 
 ## Punctuation
 

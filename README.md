@@ -119,7 +119,7 @@ docker compose -f docker/docker-compose.yml up -d --build   # needs onnx_models/
 python api/test_client.py --ref ref.wav --text "我喺Zoom開會，但係個microphone有問題。" --output out.wav
 ```
 
-The weights are mounted into the container, not baked into the image. On a CPU the flow decoder and vocoder dominate: about real time at 10 flow steps. See `api/README.md` for the fields, errors, settings and what differs from the SoulX-Podcast API.
+The weights are mounted into the container, not baked into the image. On a CPU the flow decoder and vocoder dominate: about real time at 10 flow steps. See `api/API.md` for the client reference (fields, Jyutping input, streaming, errors, limits) and `api/README.md` for running it, the settings and what differs from the SoulX-Podcast API.
 
 #### Playground
 

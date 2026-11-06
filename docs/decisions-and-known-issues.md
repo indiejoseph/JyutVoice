@@ -57,10 +57,35 @@ Found by running the test inputs of a sibling Cantonese TTS service's normaliser
 - The English-capable pipeline is **not** designated "best": `checkpoints/best/` still holds the Cantonese-only best, and the newer pipeline costs about +1 point adjusted Cantonese SER
   (see [evaluation.md](evaluation.md)). Listening confirmation of the new pipeline is the maintainer's call.
 - The MCE corpus has no license; trained models derived from it are for internal use until that is settled.
+- zoengjyutgaai rows: 142 clips appear twice in the source (same id, identical text and duration, all in seoiwuzyun part 3); they were left in. The speaker is one actor, so a model trained on it
+  alone would have one voice; the variant keeps the encoder frozen and mixes other speakers' rows, but the single x-vector can still tie the style to one voice (listen with other voices). **The validation rows are a random 5% of the rows (`dataset_valid_ratio`, `train_test_split`), not held-out episodes** (the `episode` column is stored but unused), so for the zoengjyutgaai part the validation loss only shows generalisation to neighbouring lines of episodes already trained on and cannot show memorisation of the stories; the 60 conversational test sentences are the only out-of-domain check so far. A real test would hold out a whole work (for example the Mao biography, 5.9 h) from training.
 - The sampler renders about 10% short unless `length_scale` 1.1 is used, and sampler selection is noisy (see training facts).
 - `！` and `？` are barely trained (see text-frontend.md).
-- All ONNX / API / Docker / docs work is uncommitted on branch `prosody-cfm` until the maintainer says otherwise. Branch `dur` was never pushed.
+- The ONNX / API / Docker / playground / docs work is committed and pushed on branch `prosody-cfm` (4 commits on top of `a78a9cf`; `origin/prosody-cfm` was at `fa74adc` on 2026-10-21). Branch `dur` is 6 commits ahead of `origin/dur`, deliberately not pushed. Nothing is pushed until the maintainer says so.
+- **Semantic prosody** (the model does not know what the words mean; the redesign keeps the phone encoder as it is and lets semantic features condition the prosody stages) lives on branch `semantic-prosody`, started from the tip of `prosody-cfm`.
+  The data pipeline, semantic stream, control channels, trainer flags and evaluation script are written and tested; **nothing is trained on real data yet** and the duration sampler, ONNX path and API do not use it. See [semantic-prosody.md](semantic-prosody.md).
 - `tests/test_number_utils.py` is stale (11 failures also on a clean checkout of the base commit) and is deselected in the standard run.
+- **Faster flow decoder: a 1-step MeanFlow estimator in place of CosyVoice2's CFM (proposed 2026-11-05, NOT run). Speed is wanted, not only quality.** On a CPU the flow decoder and HiFT take nearly all the time
+  (see [inference-and-api.md](inference-and-api.md)), so this is where the speed is. What was established (comparison of the SoulX-Podcast flow with the one used here, weights loaded on CPU):
+  - SoulX's flow stage is CosyVoice2's `CausalMaskedDiffWithXvec` + `CausalConditionalCFM` (6561 tokens at 25 Hz, 2 mel frames per token, speaker affine 192 -> 80, cosine time schedule, CFG 0.7); it adds a 15-step default
+    and an optional MeanFlow path (an end-time input `r`, no CFG, 1 step).
+  - SoulX's HiFT weights are bit-identical to `pretrained_models/hift.pt` (328 of 328 tensors), so a swap gains nothing in the vocoder.
+  - The MeanFlow flow weights that SoulX deploys (the converted Chatterbox `s3gen_meanflow`) have the same tensor names and shapes as `pretrained_models/flow_decoder.pt`, plus one extra `time_embed_mixer.weight`; values are
+    nearly equal (estimator median cosine 1.000, minimum 0.95; flow encoder minimum 0.994 over 209 tensors). It was derived from CosyVoice2's flow, so the `decoder_h` space this repo predicts is very likely compatible
+    and the text side (encoder, duration sampler, ProsodyCFM) would not need retraining. **Not tested**: close weights do not guarantee the same behaviour on this repo's `decoder_h`.
+  - Nothing in it is Cantonese-specific: SoulX's Cantonese work is a LoRA on its LLM, the flow is untouched. So the expected gain is speed only. The comparison could not include SoulX's own release flow (not on the
+    development machine; downloading third-party weights needs the maintainer's go-ahead).
+  - Expected size: SoulX measured flow + HiFT at 374 ms (MeanFlow, 1 step) against 1070 ms (CFM, 4 steps) on an RTX 3090. On the CPU API one CFM step costs 2 estimator passes (CFG batch of 2) and a MeanFlow step 1;
+    from the measured real-time factors (0.75-1.15 at 10 steps, about 0.45 at 5, before the attention-mask change) the fixed cost is small, so flow + HiFT could be roughly 4 times faster with HiFT then about 80% of the
+    time. This is an estimate, not a measurement.
+  - Known costs from SoulX's own notes: the output is about 1.5 dB hotter, peaks are less even (4.6 dB spread against 2.1 dB across turns, near clipping at 1 step), speaker similarity was never measured, and at 4 steps
+    its output matches CFM in level but is only 1.3 times faster, so the gain is the single step. The API's level normalisation (to -20 dBFS speech RMS) should absorb most of the loudness difference (not tested here).
+  - **Experiment to run** (the plan; needs a GPU or CPU and the ASR service for scoring): (1) port the time mixer and the `r` input into `jyutvoice/flow/decoder.py` (about 20 lines) and load the MeanFlow estimator
+    behind a flag, the CFM path untouched; (2) render the same `decoder_h` for one fixed sentence set and voices at CFM-10 (today), **CFM-5 (never scored for quality; the cheap baseline MeanFlow has to beat)**, MeanFlow-1 and
+    MeanFlow-4; (3) compare syllable error rate with the R8 ASR, CAMPPlus similarity to the reference, level and peak, the end-of-chunk tail (see below), and wall time per sentence on the CPU API; (4) the maintainer listens
+    to paired renders. **Gate:** syllable error within about 0.3 points of CFM-10, speaker similarity not lower than CFM-5, no new clipping, and a speed-up large enough to matter (at least 2 times on flow + HiFT).
+  - Before shipping anything from it: check the license of the Chatterbox weights (not checked), and re-export the ONNX decoder if the decoder is ever moved into the ONNX path (today it runs in PyTorch).
+  - Related: it does not touch prosody (the problems in [semantic-prosody.md](semantic-prosody.md)) or the decoder prompt; HiFT becomes the next bottleneck.
 
 ## Decisions and negative results
 
@@ -89,7 +114,9 @@ Found by running the test inputs of a sibling Cantonese TTS service's normaliser
 | Mandarin | Dropped from scope (2026-10). Focus is Cantonese + English. | `mandarin/` code stays but is unused |
 | Teacher for English / code-mixing | The Cantonese LLM is **not** used. | the maintainer judged it bad on English by ear; code-mixed data is human speech (MCE) |
 | English-only fine-tune of the encoder | Done: English words 47% -> 97-99% recognised; Cantonese SER +about 1 point. | `yue_en_encoder` + `yue_en_flowdp` recipe |
+| Breath at the end of a chunk (reported 2026-11-04, wordshk-speech-data) | **Fixed by silencing the pad frames (`trim_edges`, on by default).** Not caused by prosody. | The flow decoder renders the pad/blank tokens after the last sound as a steady 1-4 kHz noise floor whose level depends on the voice. Last 100 ms under the speech peak, same text and seed, prosody_strength 0.75: `2ir7x` -63 dB, `x9la5` -55, `rjrvy`/`eag6c`/`cy3zx` -44 to -56, default female `v3` -31, noisy-reference `k90lw` -19. For `v3` the tail is the same at prosody_strength 0-1, prosody off, `dp_temperature` 0/0.3/1, `dp_pause_temperature` 0, and without the final 。 (5-6 frames at -30 to -38 dB; the 。 token itself still decays normally). An SSML break cuts it to digital silence, which makes it obvious. It loosely follows the reference clip's noise floor, but the `v3` clip's quiet frames are low-frequency rumble, not the 1-4 kHz tail, so the mechanism is not proven. All 26,437 rows of `wordshk-speech-data/output/rest_kept_female.opus.parquet` (`v3`) have it: median last 100 ms -37 dB re peak (clean voices -55 to -63), 25% above -30 dB; they are NOT re-rendered. The maintainer listened to the trimmed render and confirmed it. A fix at the source (the decoder, or a pad-frame loss in training) is not done. |
 | `genkai_flow_prosody.yaml` | Never use. | no-blank + BERT + sampler contradicts the ablations; never run |
+| zoengjyutgaai (storytelling, one actor, CC0) as training data for the sampler and ProsodyCFM | **Deployed 2026-10-24 on the maintainer's instruction** (after listening; not a general improvement, see below). | all-clips mix + `length_scale` 1.25 (pace-matched for one reference clip only): adjusted SER 3.48% vs 4.30% deployed at the same pace, English 99% / CER 1.0% vs 97% / 1.8%; the half-clips mix is no better than deployed; pitch statistics unchanged; **listening (maintainer, 2026-10-24, blind page, 5 voices): only the rows using the actor's own dramatic reference clip sound better than the deployed model; with the other voices all four systems sound alike.** The style is tied to the actor's x-vector (the API path takes nothing but the x-vector from the clip), not carried by the text. Feeding the actor's x-vector to the acoustic stages and the target voice's to the flow decoder moves the style but leaks identity: CAMPPlus similarity to the target's own reference falls (lower voice 0.82 -> 0.75, higher voices 0.79 -> 0.68 and 0.72 -> 0.50) and rises toward the actor, for the deployed model as well, because the frozen encoder's features carry speaker timbre (see [evaluation.md](evaluation.md)) |
 
 ## Gotchas that have each cost a session
 
@@ -101,6 +128,11 @@ Found by running the test inputs of a sibling Cantonese TTS service's normaliser
    durations, ProsodyCFM and HiFT noise only.
 6. **A float WAV read as int16** gives bogus mismatches (see evaluation.md).
 7. **NLTK data permissions** in the Docker image (`chmod -R a+rX`).
+8. **The text front end is not thread-safe.** The endpoints run it in a thread pool, and pydips's native `bert_cut_batch_c` **segfaults** (exit 139, the whole server, no Python traceback; Docker
+   shows `ExitCode` 0 again once the restart policy has started the container, so look at the `die` event or run with `PYTHONFAULTHANDLER=1`) when two threads segment at once: four concurrent speech
+   requests, or `/v1/text/jyutping` next to `/v1/audio/speech` as the playground sends them. Seen 2026-10-24 as the CPU container restarting about half a second after a jyutping request. Fixed by
+   `_FRONTEND_LOCK` in `api/service.py` around the front end of `_plan_text` and `to_jyutping` (about 10 ms, so it costs no throughput); `tests/test_api_concurrency.py`. A container built before the fix
+   still has the bug.
 8. **`datasets` 3.x vs 4.x:** `List` vs `Sequence` features; run `scripts/downgrade_hf_features.py` before a 3.x machine loads shards written by 4.x.
 9. **Dataset parts are joined on common columns**; one part without `silence` turns pause-aware MAS off for all rows.
 10. **Configs contain machine-specific absolute paths** (datasets, checkpoints, ASR endpoints). Edit before running; never commit a path that names a private host.
