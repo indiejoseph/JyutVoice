@@ -89,12 +89,12 @@ def phone_position(counts: np.ndarray):
     return tau.reshape(1, 1, -1), dur.reshape(1, 1, -1)
 
 
-def text_tokens(text: str, lang: str = "yue", phone: Optional[str] = None, add_blank: bool = True) -> dict:
+def text_tokens(text: str, lang: str = "yue", phone: Optional[str] = None, add_blank: bool = True, jyutping: bool = False) -> dict:
     """A word-segmented, normalised sentence (see jyutvoice.text.text_processor.prepare_text) -> the model's token arrays, each (1, T) int64: x, lang, tone,
-    word_pos, syllable_pos, with a blank token between the tokens when the model was trained with `add_blank`."""
+    word_pos, syllable_pos, with a blank token between the tokens when the model was trained with `add_blank`. `jyutping=True`: Jyutping syllables in the text are read as written."""
     from jyutvoice.text import text_to_sequence
 
-    ids, tones, word_pos, syllable_pos, lang_ids = text_to_sequence(text, lang=lang, phone=phone)
+    ids, tones, word_pos, syllable_pos, lang_ids = text_to_sequence(text, lang=lang, phone=phone, jyutping=jyutping)
 
     def arr(v):
         if add_blank:  # the blank token (id 0) between and around the tokens, as jyutvoice.utils.utils.intersperse
@@ -159,6 +159,7 @@ class OnnxAcousticModel:
         dp_temperature: float = 0.3,
         dp_pause_temperature: float = 1.0,
         prosody_temperature: float = 0.5,
+        prosody_strength: float = 0.75,
         use_prosody: bool = True,
         seed: Optional[int] = None,
         randn: Optional[Callable[[tuple], np.ndarray]] = None,
@@ -166,7 +167,8 @@ class OnnxAcousticModel:
         """x, lang, tone, word_pos, syllable_pos: (1, T) int64, the blanks between tokens already in; spk_embed (1, spk_dim) float32, L2-normalised.
 
         `rounding` (default: the exported model's own) and `length_scale` as in `JyutVoiceTTS.synthesise`; `dp_temperature` / `dp_pause_temperature` are the noise scales
-        of the flow duration sampler for speech tokens and pause tokens (ignored by the regression predictor); `prosody_temperature` that of ProsodyCFM. The noise comes from
+        of the flow duration sampler for speech tokens and pause tokens (ignored by the regression predictor); `prosody_temperature` that of ProsodyCFM;
+        `prosody_strength` blends the ProsodyCFM output back towards the encoder mean (1: full prosody, 0: the mean, same as `use_prosody=False`). The noise comes from
         `randn(shape)` (default: numpy's generator, seeded by `seed`); the duration noise is drawn first."""
         if x.shape[0] != 1:
             raise ValueError("one sentence at a time (batch size 1)")
@@ -199,7 +201,7 @@ class OnnxAcousticModel:
             raise ValueError("the sentence has no frames: empty text?")
 
         mu_y = expand_frames(mu_x, counts)
-        if self.prosody is None or not use_prosody:
+        if self.prosody is None or not use_prosody or prosody_strength <= 0.0:
             return AcousticResult(mu_y, counts, logw)
         h_text_y = expand_frames(enc_out, counts)
         tau, dur = phone_position(counts)
@@ -208,4 +210,6 @@ class OnnxAcousticModel:
         out = self.prosody.run(
             ["mu_y_out"], {"mu_y": mu_y, "h_text_y": h_text_y, "tau": tau, "dur": dur, "y_mask": y_mask, "spk_embed": spk_embed, "noise": noise}
         )[0]  # fmt: skip
+        if prosody_strength < 1.0:
+            out = mu_y * np.float32(1.0 - prosody_strength) + out * np.float32(prosody_strength)
         return AcousticResult(out, counts, logw, mu_y_mean=mu_y)

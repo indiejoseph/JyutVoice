@@ -1,5 +1,6 @@
-# JyutVoice TTS API, CPU only. Build context is the repository root (see docker-compose.yml):
+# JyutVoice TTS API. Build context is the repository root (see docker-compose.yml, and docker-compose.gpu.yml for the GPU variant):
 #     docker build -f docker/Dockerfile -t jyutvoice-api:cpu .
+#     docker build -f docker/Dockerfile -t jyutvoice-api:gpu --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124 .
 # The model weights are not in the image: mount onnx_models/ (scripts/export_onnx.py) and the pretrained decoder files (docker-compose.yml does).
 FROM python:3.11-slim
 
@@ -15,11 +16,12 @@ RUN apt-get update \
 
 WORKDIR /app
 
-# PyTorch from the CPU wheel index (the default PyPI wheel brings about 3 GB of CUDA libraries)
-RUN pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+# PyTorch from the CPU wheel index (the default PyPI wheel brings about 3 GB of CUDA libraries); the GPU image passes the CUDA index instead
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cpu
+RUN pip install torch==2.6.0 torchaudio==2.6.0 --index-url ${TORCH_INDEX}
 
 COPY api/requirements.txt api/requirements.txt
-RUN pip install --extra-index-url https://download.pytorch.org/whl/cpu -r api/requirements.txt \
+RUN pip install --extra-index-url ${TORCH_INDEX} -r api/requirements.txt \
     && pip install https://github.com/indiejoseph/WeTextProcessing/archive/ae36e7c2781ff79373610d0158f195e25690c4b0.zip
 
 # English g2p reads these at import; fetch them now so that the container starts offline. The downloader writes the zips as 0600: the app user (below) could not read

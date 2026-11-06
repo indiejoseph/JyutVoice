@@ -1,8 +1,9 @@
-"""The TTS service behind the API: the exported ONNX acoustic model, the CosyVoice2 flow decoder and HiFT vocoder (PyTorch, CPU), and the CAMPPlus speaker model.
+"""The TTS service behind the API: the exported ONNX acoustic model (CPU), the CosyVoice2 flow decoder and HiFT vocoder (PyTorch, on the CPU or a GPU: DEVICE, PRECISION),
+and the CAMPPlus speaker model (CPU).
 
 Same division of work as the SoulX-Podcast service: `prepare_speech_context` does what can fail on bad input (reference clip, text front end) so that the HTTP layer can answer
 400/404 before any audio is sent, `generate_speech_bytes` returns the whole file, `stream_speech_bytes` yields it chunk by chunk. One synthesis at a time (a lock): the
-decoder and the vocoder already use all the cores the container is given.
+decoder and the vocoder already use all the cores (or the whole GPU) they are given.
 """
 from __future__ import annotations
 
@@ -17,21 +18,30 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple, Union
 from urllib.parse import unquote, urlparse
 
 import numpy as np
 import torch  # before onnxruntime (see infer_onnx.py)
 from hyperpyyaml import load_hyperpyyaml
 
-from api.audio import CEILING, apply_level, decode_audio, level_gain, tensor_to_pcm16_bytes, wav_bytes_from_pcm, wav_header
+from api.audio import CEILING, SAMPLE_RATE, apply_level, decode_audio, level_gain, tensor_to_pcm16_bytes, wav_bytes_from_pcm, wav_header
 from api.config import APIConfig, config
-from api.models import SpeechRequest
+from api.models import JyutpingRequest, SpeechRequest
 from api.text_split import split_text
+from jyutvoice.text.jyutping_input import first_foreign_token, only_jyutping, split_runs
+from jyutvoice.text.jyutping_output import jyutping_string, text_readings
+from jyutvoice.text.ssml import MAX_RATE, MIN_RATE, Pause, Speech, is_ssml, parse_ssml, plain_text
 from jyutvoice.utils.onnx_infer import extract_spk_embedding, load_flow_decoder, prepare_text, synthesise_wave, to_16k_mono
 from jyutvoice.utils.onnx_synth import OnnxAcousticModel, load_session, text_tokens
 
 logger = logging.getLogger(__name__)
+
+_DTYPES = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}  # PRECISION -> the autocast dtype (None: no autocast)
+
+# The text front end (WeTextProcessing, the pydips segmenter, g2p) runs in the request thread pool and is not thread-safe: pydips's native segmenter segfaults (exit 139, the
+# whole server) when two threads segment at once. It takes ~10 ms, so taking turns costs nothing; the synthesis has its own lock.
+_FRONTEND_LOCK = threading.Lock()
 
 _VOCODER_UNLIMITED = 100.0  # HiFT clamps its output to +-audio_limit (0.99); for some voices it would be 1.2-1.3 x full scale, which that clamp flattens
 
@@ -47,26 +57,35 @@ class PromptCacheMiss(LookupError):
     """prompt_cache_id names no voice in the cache (never sent, or evicted): the client sends prompt_audio again."""
 
 
+_CACHE_KEY = re.compile(r"^pc_[0-9a-f]{32}$")  # what _voice mints: anything else can never name a file
+
+
 @dataclass
 class Chunk:
     text: str  # the prepared (normalised, word-segmented) text
     tokens: Dict[str, np.ndarray]
+    length_scale: Optional[float] = None  # from SSML <prosody rate>; None: the plan's
+    volume_db: float = 0.0  # from SSML <prosody volume>: a gain applied after the levelling
+    pause_ms: int = 0  # silence after this chunk's speech (SSML <break>)
 
 
 @dataclass
 class SpeechPlan:
     chunks: List[Chunk]
-    spk_embed: torch.Tensor  # (1, 192), L2-normalised x-vector
-    c: torch.Tensor  # the flow decoder's speaker conditioning
+    spk_embed: torch.Tensor  # (1, 192), L2-normalised x-vector, on the CPU
+    c: torch.Tensor  # the flow decoder's speaker conditioning, on the decoder's device
     seed: int
     flow_steps: int
     length_scale: float
     dp_temperature: float
     dp_pause_temperature: float
     prosody_temperature: float
-    use_prosody: bool
+    use_prosody: bool = True
+    prosody_strength: float = 0.75
+    trim_edges: bool = True  # silence the decoder's noise floor in the pad frames at both ends of every chunk (jyutvoice.utils.edge_trim)
     level_dbfs: Optional[float] = None  # speech RMS to level the output to; None leaves the vocoder's own level (limited at CEILING)
     gain: Optional[float] = None  # set by the first chunk, used by all of them
+    lead_ms: int = 0  # silence before the first chunk (an SSML <break> that comes first)
 
 
 def _split_prepared(text: str, tokens_of, max_tokens: int) -> List[Tuple[str, Dict[str, np.ndarray]]]:
@@ -84,7 +103,9 @@ def _split_prepared(text: str, tokens_of, max_tokens: int) -> List[Tuple[str, Di
 class TTSService:
     def __init__(self, cfg: APIConfig = config):
         self.cfg = cfg
-        self.device = torch.device("cpu")
+        if cfg.device.startswith("cuda") and not torch.cuda.is_available():
+            raise RuntimeError(f"DEVICE={cfg.device} but CUDA is not available here (run the GPU image with --gpus, docker/docker-compose.gpu.yml, or set DEVICE=cpu)")
+        self.device = torch.device(cfg.device)
         self._lock = threading.Lock()  # one synthesis at a time
         self._cache: "OrderedDict[str, Tuple[torch.Tensor, torch.Tensor]]" = OrderedDict()
         self._cache_lock = threading.Lock()
@@ -111,7 +132,10 @@ class TTSService:
         self.hift.load_state_dict(torch.load(os.path.join(cfg.pretrained_dir, "hift.pt"), map_location="cpu"))
         self.hift.audio_limit = _VOCODER_UNLIMITED  # `_level` limits and levels the audio instead, from its true level
         self.spk_model = load_session(os.path.join(cfg.pretrained_dir, "campplus.onnx"), threads=1)
-        logger.info("models loaded in %.1f s", time.time() - t0)
+        logger.info(
+            "models loaded in %.1f s; flow decoder and vocoder on %s (%s), flow decoder %s, vocoder %s",
+            time.time() - t0, self.device, torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else "CPU", cfg.precision, cfg.vocoder_precision,
+        )  # fmt: skip
         if cfg.warmup:
             self._warmup()
         self._loaded = True
@@ -122,9 +146,12 @@ class TTSService:
         g = torch.Generator().manual_seed(0)
         spk = torch.nn.functional.normalize(torch.randn(1, 192, generator=g), dim=1)
         with torch.no_grad():
-            c = self.spk_affine(spk)
+            c = self.spk_affine(spk.to(self.device))
         plan = self._plan_text("你好，我係 JyutVoice。今日係2026年10月21日。", spk, c, self._defaults(), normalize=self.cfg.text_normalize)
-        synthesise_wave(self.acoustic, self.decoder, self.hift, spk, c, plan.chunks[0].tokens, device=self.device, seed=0, n_timesteps=2)
+        synthesise_wave(
+            self.acoustic, self.decoder, self.hift, spk, c, plan.chunks[0].tokens, device=self.device, seed=0, n_timesteps=2, decoder_dtype=_DTYPES[self.cfg.precision],
+            vocoder_dtype=_DTYPES[self.cfg.vocoder_precision],
+        )  # fmt: skip
         logger.info("warm-up done in %.1f s", time.time() - t0)
 
     def is_loaded(self) -> bool:
@@ -133,7 +160,10 @@ class TTSService:
     def info(self) -> dict:
         with self._cache_lock:
             cached = len(self._cache)
-        return {"duration_model": self.acoustic.dp_kind, "prosody": self.acoustic.has_prosody, "cached_prompts": cached}
+        return {
+            "device": str(self.device), "precision": self.cfg.precision, "vocoder_precision": self.cfg.vocoder_precision,
+            "duration_model": self.acoustic.dp_kind, "prosody": self.acoustic.has_prosody, "cached_prompts": cached,
+        }  # fmt: skip
 
     # ---- the reference voice ------------------------------------------------------------------------------------------------------------------------
 
@@ -171,7 +201,7 @@ class TTSService:
         return data
 
     def _speaker(self, payload: bytes) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Audio file bytes -> (L2-normalised x-vector (1, 192), the decoder's conditioning from it)."""
+        """Audio file bytes -> (L2-normalised x-vector (1, 192) on the CPU, the decoder's conditioning from it on the decoder's device)."""
         waveform, sr = decode_audio(payload)
         seconds = waveform.shape[1] / sr
         if seconds < self.cfg.prompt_min_seconds:
@@ -180,8 +210,45 @@ class TTSService:
         speech = to_16k_mono(waveform, sr)
         spk_embed = torch.nn.functional.normalize(extract_spk_embedding(self.spk_model, speech), dim=1)  # the model normalises it first
         with torch.no_grad():
-            c = self.spk_affine(spk_embed)
+            c = self.spk_affine(spk_embed.to(self.device))
         return spk_embed, c
+
+    def _cache_path(self, key: str) -> Optional[str]:
+        """Where the reference clip of a cache id lives (None: the id is malformed, or file backing is off). The key is hex-only, so no path can escape the directory."""
+        if not _CACHE_KEY.match(key):
+            return None
+        directory = self.cfg.prompt_cache_dir
+        if not directory:
+            return None
+        return os.path.join(directory, key)
+
+    def _store_memory(self, key: str, voice: Tuple[torch.Tensor, torch.Tensor]) -> None:
+        """Voice into the memory LRU; entries evicted here lose their files too."""
+        with self._cache_lock:
+            self._cache[key] = voice
+            while len(self._cache) > max(self.cfg.prompt_cache_size, 1):
+                old, _ = self._cache.popitem(last=False)
+                old_path = self._cache_path(old)
+                if old_path is not None:
+                    try:
+                        os.remove(old_path)
+                    except OSError:
+                        pass
+
+    def _remember(self, key: str, payload: bytes, voice: Tuple[torch.Tensor, torch.Tensor]) -> None:
+        """New voice into the memory LRU and its clip into the file cache (best-effort: the cache must never break synthesis)."""
+        path = self._cache_path(key)
+        if path is not None:
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                tmp = path + f".{os.getpid()}.tmp"
+                with open(tmp, "wb") as f:
+                    f.write(payload)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+            except OSError:
+                logger.warning("prompt cache: cannot store %s", key, exc_info=True)
+        self._store_memory(key, voice)
 
     def _voice(self, request: SpeechRequest) -> Tuple[str, torch.Tensor, torch.Tensor]:
         if request.prompt_audio and request.prompt_cache_id:
@@ -189,11 +256,22 @@ class TTSService:
         if request.prompt_cache_id:
             key = request.prompt_cache_id
             with self._cache_lock:
-                if key not in self._cache:
-                    raise PromptCacheMiss(f"prompt_cache_id {key!r} is not in the cache; send prompt_audio again")
-                self._cache.move_to_end(key)
-                spk_embed, c = self._cache[key]
-            return key, spk_embed, c
+                if key in self._cache:
+                    self._cache.move_to_end(key)
+                    spk_embed, c = self._cache[key]
+                    return key, spk_embed, c
+            path = self._cache_path(key)
+            if path is not None:
+                try:
+                    with open(path, "rb") as f:
+                        payload = f.read()
+                except OSError:
+                    payload = b""
+                if payload:
+                    voice = self._speaker(payload)
+                    self._store_memory(key, voice)
+                    return key, voice[0], voice[1]
+            raise PromptCacheMiss(f"prompt_cache_id {key!r} is not in the cache; send prompt_audio again")
         if not request.prompt_audio:
             raise ValueError("prompt_audio (base64 of the reference clip) or prompt_cache_id is required")
         payload = self._read_prompt_bytes(request.prompt_audio)
@@ -204,10 +282,7 @@ class TTSService:
                 self._cache.move_to_end(key)
         if hit is None:
             hit = self._speaker(payload)
-            with self._cache_lock:
-                self._cache[key] = hit
-                while len(self._cache) > max(self.cfg.prompt_cache_size, 1):
-                    self._cache.popitem(last=False)
+            self._remember(key, payload, hit)
         return key, hit[0], hit[1]
 
     # ---- the text -----------------------------------------------------------------------------------------------------------------------------------
@@ -216,23 +291,52 @@ class TTSService:
         cfg = self.cfg
         return {
             "flow_steps": cfg.flow_steps, "length_scale": cfg.length_scale, "dp_temperature": cfg.dp_temperature,
-            "dp_pause_temperature": cfg.dp_pause_temperature, "prosody_temperature": cfg.prosody_temperature, "use_prosody": self.acoustic.has_prosody, "seed": 0,
+            "dp_pause_temperature": cfg.dp_pause_temperature, "prosody_temperature": cfg.prosody_temperature, "prosody_strength": cfg.prosody_strength,
+            "use_prosody": self.acoustic.has_prosody, "seed": 0, "trim_edges": cfg.trim_edges,
             "level_dbfs": cfg.output_level_dbfs if cfg.normalize_loudness else None,
         }  # fmt: skip
 
-    def _plan_text(self, text: str, spk_embed: torch.Tensor, c: torch.Tensor, settings: dict, normalize: bool) -> SpeechPlan:
+    def _parse_ssml(self, text: str) -> List[Union[Speech, Pause]]:
+        """SSML -> its runs of speech and pauses (jyutvoice.text.ssml), with the server's limits on breaks. Bad SSML is an SSMLError, which is a ValueError (a 400)."""
+        return parse_ssml(text, round(self.cfg.max_break_seconds * 1000), round(self.cfg.max_total_break_seconds * 1000))
+
+    def _plan_text(self, text: str, spk_embed: torch.Tensor, c: torch.Tensor, settings: dict, normalize: bool, input_type: str = "auto") -> SpeechPlan:
+        """`input_type`: see SpeechRequest. "text" never looks for typed Jyutping or SSML; "jyutping" checks that the whole input is syllables and marks first; SSML (found by
+        "auto", asked for by "ssml") is cut into runs of speech, each planned like a plain text, and pauses, which become silence after the chunk before them."""
+        jyutping = input_type != "text"
+        if input_type == "jyutping":
+            foreign = first_foreign_token(split_runs(text))
+            if foreign is not None:
+                raise ValueError(f"input_type is jyutping but {foreign!r} is not a Jyutping syllable (a lower-case syllable with its tone digit 1-6, such as nei5)")
+        ssml = input_type == "ssml" or (input_type == "auto" and is_ssml(text))
+        items = self._parse_ssml(text) if ssml else [Speech(text)]
         add_blank = self.acoustic.add_blank
-        tokens_of = lambda t: text_tokens(t, lang="yue", add_blank=add_blank)  # noqa: E731
+        tokens_of = lambda t: text_tokens(t, lang="yue", add_blank=add_blank, jyutping=jyutping)  # noqa: E731
         chunks: List[Chunk] = []
-        for piece in split_text(text, self.cfg.max_chunk_chars):
-            prepared = prepare_text(piece, "yue", "pydips", normalize).strip()
-            if not any(ch.isalnum() for ch in prepared):  # nothing but marks (or nothing): it would be a pause, not speech
-                continue
-            for part, tokens in _split_prepared(prepared, tokens_of, self.acoustic.max_tokens):
-                chunks.append(Chunk(part, tokens))
+        lead_ms = 0
+        with _FRONTEND_LOCK:
+            for item in items:
+                if isinstance(item, Pause):
+                    if chunks:
+                        chunks[-1].pause_ms += item.ms
+                    else:
+                        lead_ms += item.ms
+                    continue
+                length_scale = None
+                if item.rate != 1.0:
+                    speed = self.cfg.length_scale / settings["length_scale"] * item.rate  # the request's speed times the markup's rate
+                    if not MIN_RATE - 1e-9 <= speed <= MAX_RATE + 1e-9:
+                        raise ValueError(f"speed {speed:g} (the speed of the request times the prosody rate {item.rate:g}) has to stay between {MIN_RATE:g} and {MAX_RATE:g}")
+                    length_scale = settings["length_scale"] / item.rate
+                for piece in split_text(item.text, self.cfg.max_chunk_chars):
+                    prepared = prepare_text(piece, "yue", "pydips", normalize, jyutping=jyutping).strip()
+                    if not any(ch.isalnum() for ch in prepared):  # nothing but marks (or nothing): it would be a pause, not speech
+                        continue
+                    for part, tokens in _split_prepared(prepared, tokens_of, self.acoustic.max_tokens):
+                        chunks.append(Chunk(part, tokens, length_scale, item.volume_db))
         if not chunks:
             raise ValueError("input has nothing to read")
-        return SpeechPlan(chunks=chunks, spk_embed=spk_embed, c=c, **settings)
+        return SpeechPlan(chunks=chunks, spk_embed=spk_embed, c=c, lead_ms=lead_ms, **settings)
 
     def prepare_speech_context(self, request: SpeechRequest) -> dict:
         """Everything that can be wrong with the request: the reference voice (and its cache id), the text. Returns {"prompt_cache_id", "prepared"}."""
@@ -248,16 +352,31 @@ class TTSService:
             settings["dp_temperature"] = request.dp_temperature
         if request.prosody_temperature is not None:
             settings["prosody_temperature"] = request.prosody_temperature
+        if request.prosody_strength is not None:
+            settings["prosody_strength"] = request.prosody_strength
         if request.prosody is not None:
             if request.prosody and not self.acoustic.has_prosody:
                 raise ValueError("this model was exported without ProsodyCFM: prosody=true is not available")
             settings["use_prosody"] = request.prosody
         if request.normalize_loudness is not None:
             settings["level_dbfs"] = self.cfg.output_level_dbfs if request.normalize_loudness else None
+        if request.trim_edges is not None:
+            settings["trim_edges"] = request.trim_edges
         settings["seed"] = request.seed if request.seed is not None else secrets.randbelow(2**31)
         normalize = request.normalize_text if request.normalize_text is not None else self.cfg.text_normalize
-        plan = self._plan_text(request.input, spk_embed, c, settings, normalize)
+        plan = self._plan_text(request.input, spk_embed, c, settings, normalize, request.input_type)
         return {"prompt_cache_id": cache_id, "prepared": plan}
+
+    def to_jyutping(self, request: JyutpingRequest) -> dict:
+        """The readings the TTS would use for `request.input` (see jyutvoice.text.jyutping_output): normalised and segmented like a speech request's text, typed syllables kept."""
+        if len(request.input) > self.cfg.max_input_chars:
+            raise ValueError(f"input is {len(request.input)} characters, the limit is {self.cfg.max_input_chars}")
+        normalize = request.normalize_text if request.normalize_text is not None else self.cfg.text_normalize
+        text = plain_text(self._parse_ssml(request.input)) if is_ssml(request.input) else request.input
+        with _FRONTEND_LOCK:
+            prepared = prepare_text(text, "yue", "pydips", normalize, jyutping=True).strip()
+            tokens = text_readings(prepared)
+        return {"input": request.input, "normalized_text": prepared, "jyutping": jyutping_string(tokens), "tokens": tokens}
 
     # ---- synthesis ----------------------------------------------------------------------------------------------------------------------------------
 
@@ -280,10 +399,13 @@ class TTSService:
             t0 = time.time()
             wav, info = synthesise_wave(
                 self.acoustic, self.decoder, self.hift, plan.spk_embed, plan.c, chunk.tokens, device=self.device, seed=plan.seed + index, n_timesteps=plan.flow_steps,
-                length_scale=plan.length_scale, dp_temperature=plan.dp_temperature, dp_pause_temperature=plan.dp_pause_temperature,
-                prosody_temperature=plan.prosody_temperature, use_prosody=plan.use_prosody,
+                length_scale=plan.length_scale if chunk.length_scale is None else chunk.length_scale, dp_temperature=plan.dp_temperature, dp_pause_temperature=plan.dp_pause_temperature,
+                prosody_temperature=plan.prosody_temperature, prosody_strength=plan.prosody_strength, use_prosody=plan.use_prosody, decoder_dtype=_DTYPES[self.cfg.precision],
+                vocoder_dtype=_DTYPES[self.cfg.vocoder_precision], trim_edges=plan.trim_edges,
             )  # fmt: skip
-        wav = self._level(plan, wav)
+        wav = self._level(plan, wav.float().cpu())
+        if chunk.volume_db:  # after the levelling (whose gain comes from the first chunk, volume included, would undo it); lowered, never flattened, at the ceiling
+            wav = apply_level(wav, 10 ** (chunk.volume_db / 20))
         seconds = wav.shape[1] / 24000
         logger.info(
             "chunk %d/%d: %d tokens -> %.2f s of audio in %.2f s (acoustic %.2f s, decoder+vocoder %.2f s, RTF %.2f)",
@@ -291,8 +413,21 @@ class TTSService:
         )  # fmt: skip
         return wav
 
+    @staticmethod
+    def _silence(ms: int) -> bytes:
+        return b"\x00\x00" * (ms * SAMPLE_RATE // 1000)
+
+    def _pcm_parts(self, plan: SpeechPlan) -> Iterator[bytes]:
+        """The audio of the plan in order, each part as soon as it is ready: the silence before the speech, then every chunk and the silence (SSML break) after it."""
+        if plan.lead_ms:
+            yield self._silence(plan.lead_ms)
+        for i, chunk in enumerate(plan.chunks):
+            yield tensor_to_pcm16_bytes(self._synthesise(plan, i))
+            if chunk.pause_ms:
+                yield self._silence(chunk.pause_ms)
+
     def generate_pcm(self, plan: SpeechPlan) -> bytes:
-        return b"".join(tensor_to_pcm16_bytes(self._synthesise(plan, i)) for i in range(len(plan.chunks)))
+        return b"".join(self._pcm_parts(plan))
 
     def generate_speech_bytes(self, request: SpeechRequest, plan: SpeechPlan) -> bytes:
         pcm = self.generate_pcm(plan)
@@ -303,8 +438,7 @@ class TTSService:
         if request.output_format == "wav":
             yield wav_header(None)
         try:
-            for i in range(len(plan.chunks)):
-                yield tensor_to_pcm16_bytes(self._synthesise(plan, i))
+            yield from self._pcm_parts(plan)
         except Exception:  # the status line is long sent: all that is left is to end the stream
             logger.error("streaming synthesis failed", exc_info=True)
 

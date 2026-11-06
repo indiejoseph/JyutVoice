@@ -5,7 +5,7 @@ call. It looks and works like the SoulX-Podcast playground, adapted to this mode
 are this model's (seed, speed, flow steps, duration and prosody noise, ProsodyCFM, text normalisation).
 
 ```
-browser  ->  playground/server.py  ->  JyutVoice API  (POST /v1/audio/speech, Bearer key)
+browser  ->  playground/server.py  ->  JyutVoice API  (POST /v1/audio/speech and /v1/text/jyutping, Bearer key)
              (holds the key, no login)
 ```
 
@@ -49,6 +49,18 @@ The compose file joins the network `jyutvoice_default` that the API's project cr
   aloud); `extra_voices` in a `POST /api/synthesize` body gives a speaker its own voice (`{"2": {"voice_id": "yue-high-1"}}` or `{"2": {"prompt_audio": "data:..."}}`).
 - **Advanced:** an empty box means the server's default; only filled boxes are sent. Streaming plays the pieces as the API finishes them (the API makes one chunk of up to 100
   characters at a time, so a short text arrives all at once).
+- **Jyutping given to the model:** pressing Generate also asks the API for the readings of the text (`POST /v1/text/jyutping`, through the proxy's `POST /api/jyutping`) and shows them in a card
+  under the status line, while the audio is being made: each character with the syllable the text front end chose, English words marked `EN` (they have no Jyutping, the model reads
+  them with English phones), typed Jyutping marked as typed, the text after normalisation (numbers and dates read out, the cut into words), and a plain Jyutping line with a "Copy Jyutping"
+  button. A dialogue shows one block per turn. If the readings cannot be fetched the card says so and the
+  audio is made anyway.
+- **Correct the readings first:** "To Jyutping" converts the text and fills an editable Jyutping box (one line per turn, `[S1]` markers for dialogues). Edit the syllables, tick "Speak from
+  this Jyutping box", and Generate speaks the box instead of the text. Pure syllable/mark lines are sent with `input_type: jyutping` (a bad syllable is reported naming it); lines with other
+  words go as `input_type: auto` (typed syllables still as written, English in English). Editing the text unticks the box, since its content is then stale; the API-call dialog shows the same
+  input the voice will get.
+- **SSML:** type or paste SSML and press Generate; nothing else changes (`input_type: auto` detects it). The buttons under the text box fill in examples: "SSML: pauses" (a second, then half a second), "SSML: break in text" (a lone `<break>` between two sentences, no `<speak>` wrapper needed), "SSML: speed & volume"
+  (`<prosody rate>` and `volume`) and "SSML: pronunciation" (`<phoneme>`, `<say-as>`, `<sub>`). Anything the API does not support comes back as an error naming the tag. What each element does: [../api/API.md](../api/API.md#ssml-pauses-speed-volume-pronunciation).
+  The Jyutping card shows the readings of the speech only (a pause or a rate has none), so "Speak from this Jyutping box" speaks the words without them. The examples live in `index.html`; `tests/test_playground.py` checks that each is valid for the API's parser.
 - **After a take:** time, audio length, real-time factor, seed (with "Keep seed"), download as WAV.
 
 ## Files

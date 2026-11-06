@@ -1,0 +1,57 @@
+# JyutVoice TTS API on a GPU: the flow decoder and the vocoder run on CUDA, the flow decoder in bf16. Needs the NVIDIA container toolkit (`docker info` lists the nvidia runtime).
+#     docker compose -f docker/docker-compose.gpu.yml up -d --build
+# It reads the same docker/.env as the CPU file (API_KEY, ONNX_MODELS_DIR, ...), and is a separate container (jyutvoice-api-gpu, GPU_API_PORT, default 8002) in its own
+# compose project, so it can run beside the CPU one. Set PRECISION=fp32 for the unrounded flow decoder, VOCODER_PRECISION=bf16 to run HiFT in bf16 too.
+name: jyutvoice-gpu
+
+services:
+  jyutvoice-api-gpu:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        TORCH_INDEX: https://download.pytorch.org/whl/cu124
+    image: jyutvoice-api:gpu
+    container_name: jyutvoice-api-gpu
+    restart: unless-stopped
+    environment:
+      API_KEY: "${API_KEY:?API_KEY must be set (see docker/.env.example)}"
+      REQUIRE_API_KEY: "${REQUIRE_API_KEY:-true}"
+      CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-}"
+      ONNX_DIR: /app/onnx_models
+      PRETRAINED_DIR: /app/pretrained_models
+      DEVICE: cuda
+      PRECISION: "${PRECISION:-bf16}"
+      VOCODER_PRECISION: "${VOCODER_PRECISION:-fp32}"
+      # The CPU still runs the text front end, the CAMPPlus x-vector and the small ONNX acoustic model
+      TORCH_NUM_THREADS: "${TORCH_NUM_THREADS:-0}"
+      ONNX_NUM_THREADS: "${ONNX_NUM_THREADS:-2}"
+      FLOW_STEPS: "${FLOW_STEPS:-10}"
+      LENGTH_SCALE: "${LENGTH_SCALE:-1.1}"
+      NORMALIZE_LOUDNESS: "${NORMALIZE_LOUDNESS:-true}"
+      TRIM_EDGES: "${TRIM_EDGES:-true}"
+      OUTPUT_LEVEL_DBFS: "${OUTPUT_LEVEL_DBFS:--20}"
+      MAX_CHUNK_CHARS: "${MAX_CHUNK_CHARS:-100}"
+      MAX_INPUT_CHARS: "${MAX_INPUT_CHARS:-5000}"
+      MAX_BREAK_SECONDS: "${MAX_BREAK_SECONDS:-10}"
+      MAX_TOTAL_BREAK_SECONDS: "${MAX_TOTAL_BREAK_SECONDS:-60}"
+      PROMPT_CACHE_SIZE: "${PROMPT_CACHE_SIZE:-64}"
+      WARMUP: "${WARMUP:-true}"
+    ports:
+      - "${GPU_API_BIND_HOST:-127.0.0.1}:${GPU_API_PORT:-8002}:8000"
+    volumes:
+      - ${ONNX_MODELS_DIR:-../onnx_models}:/app/onnx_models:ro
+      - ${PRETRAINED_MODELS_DIR:-../pretrained_models}:/app/pretrained_models:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=8)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s

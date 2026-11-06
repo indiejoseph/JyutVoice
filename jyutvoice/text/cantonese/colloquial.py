@@ -14,6 +14,7 @@ depends on context. This module corrects the cases below. Each fires only when t
  7. 到 after 睇 見 聽 搵 ...: dou2 ("managed to see/find"), unless a degree/time word follows ("until"); 呢到 / 嗰到 (typos of 呢度 / 嗰度): dou6.
  8. CONTEXT_RULES: rules learned from HKCanCor for 下 到 返 樣 重 年 轉 位 使 坐 (previous/next character context, purity >= 90%,
     held-out accuracy of the rule set on HKCanCor utterances: 96.5% -> 97.8% of character positions, 98% of the overrides correct).
+ 9. 六: luk6 where ToJyutping gives luk1 (it does inside the words 二六 and 四六, so in years such as 二零二六年 and 一九四六年; no other context of 六 differs from luk6).
 """
 import re
 
@@ -134,6 +135,8 @@ def apply(words, per_word):
             flat[i] = "dou6"
         elif ch == "到" and cur == "dou3" and p in DOU2_PREV and n not in DOU3_NEXT:
             flat[i] = "dou2"
+        elif ch == "六" and cur == "luk1":  # ToJyutping's words 二六 / 四六 (so 二零二六年); 六 is luk6 in every dictionary and in speech
+            flat[i] = "luk6"
         else:
             for kind, key in (("c3", (p, ch, n)), ("c2r", (ch, n)), ("c2l", (p, ch))):
                 r = _RULES.get((kind, key))

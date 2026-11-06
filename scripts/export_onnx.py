@@ -16,6 +16,10 @@ Written to the output directory (the graphs have a dynamic batch and sequence le
 The flow decoder (CosyVoice2) and the HiFT vocoder stay in PyTorch: infer_onnx.py loads them from pretrained_models/. Every graph is checked against PyTorch on real
 sentences of two different lengths (identical noise for the samplers), and the whole chain (rounding, alignment, ProsodyCFM) against `JyutVoiceTTS.synthesise` with the
 decoder left out; the export fails when a difference exceeds --atol. A TensorRT engine of the flow decoder's estimator is only built with --tensorrt.
+
+The estimator of the flow decoder (the 71M network that runs 2 x n_steps times per utterance: CosyVoice2's own ONNX/TensorRT export) is written with --estimator, or alone with
+--estimator-only, to --trt-onnx (default pretrained_models/flow.decoder.estimator.fp32.onnx; inputs x mask mu t spks cond, output estimator_out, dynamic length, batch 2 for
+classifier-free guidance). On a CPU ONNX Runtime is no faster than PyTorch for it (measured 2026-10-23: x1.2 at 6.5 s of audio, x0.8 at 22 s); it is for a GPU runtime.
 """
 import argparse
 import inspect
@@ -193,6 +197,53 @@ def check_chain(tts, prosody, onnx_dir, add_blank, atol):
     return ok
 
 
+ESTIMATOR_INPUTS = ["x", "mask", "mu", "t", "spks", "cond"]
+ESTIMATOR_OUTPUT = "estimator_out"
+ESTIMATOR_LENGTHS = (37, 130)  # frames of the check inputs: odd and even, shorter and longer than the 256 the graph is traced on (the U-Net halves and doubles the length)
+
+
+def load_estimator(decoder_config, checkpoint):
+    """The CosyVoice2 flow decoder's estimator (a CausalConditionalDecoder) with the weights of flow_decoder.pt; `decoder_config` is configs/onnx_infer.yaml."""
+    from hyperpyyaml import load_hyperpyyaml
+
+    from jyutvoice.utils.onnx_infer import load_flow_decoder
+
+    with open(decoder_config) as f:
+        configs = load_hyperpyyaml(f)
+    decoder, _ = load_flow_decoder(configs, checkpoint, "cpu", unpadded_attention=False)  # the graph takes `mask` as an input: trace it with the mask
+    return decoder.estimator.eval()
+
+
+def estimator_inputs(T, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    n = lambda *shape: torch.randn(*shape, generator=g)  # noqa: E731
+    return n(2, 80, T), torch.ones(2, 1, T), n(2, 80, T), torch.rand(2, generator=g), n(2, 80), n(2, 80, T)
+
+
+def check_estimator(estimator, path, atol, lengths=ESTIMATOR_LENGTHS):
+    """The graph at `path` against `estimator` on random inputs of several lengths (batch 2: the conditional and the unconditional pass of classifier-free guidance)."""
+    import onnxruntime as ort
+
+    sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    ok = True
+    for T in lengths:
+        args = estimator_inputs(T, seed=T)
+        with torch.no_grad():
+            ref = estimator(*args)
+        out = sess.run(None, {n: a.numpy() for n, a in zip(ESTIMATOR_INPUTS, args)})
+        ok &= compare(f"flow decoder estimator, {T} frames", out, [ref], atol)
+    return ok
+
+
+def export_estimator(estimator, path, opset, atol, lengths=ESTIMATOR_LENGTHS):
+    """Write the flow decoder's estimator to `path` as CosyVoice2 does (same input and output names, dynamic length, batch fixed at 2) and check it. True when within `atol`."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    seq = {2: "seq_len"}
+    with torch.no_grad():
+        export(estimator.eval(), estimator_inputs(256), path, ESTIMATOR_INPUTS, [ESTIMATOR_OUTPUT], {"x": seq, "mask": seq, "mu": seq, "cond": seq, ESTIMATOR_OUTPUT: seq}, opset)
+    return check_estimator(estimator, path, atol, lengths)
+
+
 def build_tensorrt(args):
     from jyutvoice.utils.common import convert_onnx_to_trt
 
@@ -277,7 +328,11 @@ def main():
     ap.add_argument("--steps", type=int, help="Euler steps unrolled into the sampler graphs")
     ap.add_argument("--atol", type=float, help="largest accepted difference to PyTorch")
     ap.add_argument("--tensorrt", action="store_true", help="also build a TensorRT engine of the flow decoder's estimator (--trt-onnx -> --trt-plan)")
-    ap.add_argument("--trt-onnx", default="pretrained_models/flow.decoder.estimator.fp32.onnx")
+    ap.add_argument("--trt-onnx", default="pretrained_models/flow.decoder.estimator.fp32.onnx", help="where the flow decoder estimator graph is written (--estimator) and read (--tensorrt)")
+    ap.add_argument("--estimator", action="store_true", help="also export the flow decoder's estimator to --trt-onnx (--tensorrt does it when that file is missing)")
+    ap.add_argument("--estimator-only", action="store_true", help="export only the flow decoder's estimator (no checkpoint needed), then stop")
+    ap.add_argument("--decoder-config", default=os.path.join(ROOT, "configs", "onnx_infer.yaml"), help="config that builds the flow decoder (for --estimator)")
+    ap.add_argument("--decoder-ckpt", default="pretrained_models/flow_decoder.pt", help="flow decoder weights (for --estimator)")
     ap.add_argument("--trt-plan", default="pretrained_models/flow.decoder.estimator.fp16.mygpu.plan")
     a = ap.parse_args()
 
@@ -286,6 +341,11 @@ def main():
     with open(a.config) as f:
         cfg = load_hyperpyyaml(f)
     pick = lambda cli, key: cli if cli is not None else cfg[key]  # noqa: E731
+    if a.estimator_only:
+        if not export_estimator(load_estimator(a.decoder_config, a.decoder_ckpt), a.trt_onnx, pick(a.opset, "opset_version"), pick(a.atol, "atol")):
+            raise SystemExit("export finished, but the estimator graph differs from PyTorch by more than --atol (see above)")
+        print(f"done: {a.trt_onnx}")
+        return
     checkpoint, base_config = pick(a.checkpoint, "checkpoint_path"), pick(a.base_config, "base_config")
     prosody_ckpt = None if a.no_prosody else pick(a.prosody_ckpt, "prosody_checkpoint")
     out_dir, opset, n_steps, atol = pick(a.output_dir, "output_dir"), pick(a.opset, "opset_version"), pick(a.steps, "euler_steps"), pick(a.atol, "atol")
@@ -302,6 +362,9 @@ def main():
                     {"checkpoint": checkpoint, "base_config": base_config, "prosody_checkpoint": prosody_ckpt})  # fmt: skip
     if not ok:
         raise SystemExit("export finished, but a graph differs from PyTorch by more than --atol (see above)")
+    if a.estimator or (a.tensorrt and not os.path.exists(a.trt_onnx)):
+        if not export_estimator(load_estimator(a.decoder_config, a.decoder_ckpt), a.trt_onnx, opset, atol):
+            raise SystemExit("export finished, but the estimator graph differs from PyTorch by more than --atol (see above)")
     if a.tensorrt:
         build_tensorrt(a)
     print(f"done: {out_dir} (run: python infer_onnx.py --onnx_dir {out_dir} --text ... --ref_audio ... --output ...)")

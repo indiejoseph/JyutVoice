@@ -169,6 +169,8 @@ def test_decode_audio_m4a_through_ffmpeg(tmp_path):
 
 def make_service(tmp_path=None, **cfg):
     svc = TTSService.__new__(TTSService)  # no models: only the parts that deal with the request
+    import tempfile
+    cfg.setdefault("prompt_cache_dir", str(tmp_path) if tmp_path is not None else tempfile.mkdtemp(prefix="jyutvoice-prompts-"))
     svc.cfg = APIConfig(**cfg)
     svc._cache = OrderedDict()
     svc._cache_lock = threading.Lock()
@@ -250,11 +252,26 @@ def test_voice_errors():
     svc = make_service()
     with pytest.raises(PromptCacheMiss):
         svc._voice(req(prompt_cache_id="pc_" + "0" * 32))
+    with pytest.raises(PromptCacheMiss):  # malformed ids can never name a file
+        svc._voice(req(prompt_cache_id="pc_x"))
+        svc._voice(req(prompt_cache_id="../../etc/passwd"))
     with pytest.raises(ValueError, match="not both"):
         svc._voice(req(prompt_audio=b64(CLIP), prompt_cache_id="pc_x"))
     with pytest.raises(ValueError, match="required"):
         svc._voice(req())
     assert not issubclass(PromptCacheMiss, ValueError)  # 404, not 400
+
+
+def test_voice_cache_survives_a_restart(tmp_path):
+    first = make_service(tmp_path / "cache")
+    key, spk, _ = first._voice(req(prompt_audio=b64(CLIP)))
+    assert (tmp_path / "cache" / key).is_file()  # the clip, by content hash
+    second = make_service(tmp_path / "cache")  # empty memory, same directory
+    key2, spk2, _ = second._voice(req(prompt_cache_id=key))
+    assert key2 == key and torch.equal(spk, spk2) and len(second.calls) == 1
+    with pytest.raises(PromptCacheMiss):  # deleted file reads as never-sent
+        (tmp_path / "cache" / key).unlink()
+        make_service(tmp_path / "cache")._voice(req(prompt_cache_id=key))
 
 
 def test_voice_cache_is_lru():
@@ -302,8 +319,8 @@ def test_plan_skips_chunks_without_anything_to_read(monkeypatch):
 
     svc = make_service(max_chunk_chars=10)
     svc.acoustic = SimpleNamespace(add_blank=True, max_tokens=100)
-    monkeypatch.setattr(service, "prepare_text", lambda text, lang, segmentation, normalize: text)  # no pydips or WeTextProcessing here
-    monkeypatch.setattr(service, "text_tokens", lambda text, lang, add_blank: {"x": np.zeros((1, 2 * len(text) + 1), dtype=np.int64)})
+    monkeypatch.setattr(service, "prepare_text", lambda text, lang, segmentation, normalize, jyutping=False: text)  # no pydips or WeTextProcessing here
+    monkeypatch.setattr(service, "text_tokens", lambda text, lang, add_blank, jyutping=False: {"x": np.zeros((1, 2 * len(text) + 1), dtype=np.int64)})
     settings = {"flow_steps": 10, "length_scale": 1.0, "dp_temperature": 0.3, "dp_pause_temperature": 1.0, "prosody_temperature": 0.5, "use_prosody": True, "seed": 0}
     plan = lambda text: svc._plan_text(text, torch.zeros(1, 192), torch.zeros(1, 80), settings, normalize=True)  # noqa: E731
     assert [c.text for c in plan("你好。我係Joseph。").chunks] == ["你好。", "我係Joseph。"]
@@ -378,9 +395,10 @@ def planned(monkeypatch, cfg=None, **request):
 
     svc = make_service(**(cfg or {}))
     svc.acoustic = SimpleNamespace(add_blank=True, max_tokens=100, has_prosody=True)
-    monkeypatch.setattr(service, "prepare_text", lambda text, lang, segmentation, normalize: text)
-    monkeypatch.setattr(service, "text_tokens", lambda text, lang, add_blank: {"x": np.zeros((1, 2 * len(text) + 1), dtype=np.int64)})
-    return svc.prepare_speech_context(req(input="你好。", prompt_audio=b64(CLIP), **request))["prepared"]
+    monkeypatch.setattr(service, "prepare_text", lambda text, lang, segmentation, normalize, jyutping=False: text)
+    monkeypatch.setattr(service, "text_tokens", lambda text, lang, add_blank, jyutping=False: {"x": np.zeros((1, 2 * len(text) + 1), dtype=np.int64)})
+    request.setdefault("input", "你好。")
+    return svc.prepare_speech_context(req(prompt_audio=b64(CLIP), **request))["prepared"]
 
 
 def test_loudness_is_levelled_by_default_and_the_request_and_server_can_switch_it(monkeypatch):
@@ -392,10 +410,33 @@ def test_loudness_is_levelled_by_default_and_the_request_and_server_can_switch_i
     assert planned(monkeypatch, cfg={"output_level_dbfs": -17.5}, normalize_loudness=False).level_dbfs is None
 
 
+def test_the_pad_edges_are_trimmed_by_default_and_the_request_and_server_can_switch_it(monkeypatch):
+    assert planned(monkeypatch).trim_edges is True
+    assert planned(monkeypatch, trim_edges=False).trim_edges is False
+    assert planned(monkeypatch, cfg={"trim_edges": False}).trim_edges is False
+    assert planned(monkeypatch, cfg={"trim_edges": False}, trim_edges=True).trim_edges is True
+
+
+def test_every_chunk_is_synthesised_with_the_trim_setting_of_the_plan(monkeypatch):
+    import api.service as service
+
+    seen = []
+    svc = make_service()
+    svc.acoustic = svc.decoder = svc.hift = None
+    svc.device = torch.device("cpu")
+    monkeypatch.setattr(service, "synthesise_wave", lambda *args, seed, **kw: (seen.append(kw["trim_edges"]) or sine(0.3), {"frames": 1, "t_acoustic": 0.0, "t_vocoder": 0.0}))
+    for trim in (True, False):
+        plan = plan_of(2, None)
+        plan.trim_edges = trim
+        for i in range(2):
+            svc._synthesise(plan, i)
+    assert seen == [True, True, False, False]
+
+
 def test_wav_and_pcm_outputs_and_streaming_order():
     svc = make_service()
     svc._synthesise = lambda plan, i: torch.full((1, 240 * (i + 1)), 0.25)
-    plan = SimpleNamespace(chunks=[object(), object(), object()])
+    plan = plan_of(3, None)
     wav_request, pcm_request = SimpleNamespace(output_format="wav"), SimpleNamespace(output_format="pcm")
     samples = 240 + 480 + 720
     whole = svc.generate_speech_bytes(wav_request, plan)
@@ -416,7 +457,7 @@ def test_streaming_ends_quietly_when_a_chunk_fails():
         return torch.zeros(1, 240)
 
     svc._synthesise = synth
-    parts = list(svc.stream_speech_bytes(SimpleNamespace(output_format="pcm"), SimpleNamespace(chunks=[0, 1, 2])))
+    parts = list(svc.stream_speech_bytes(SimpleNamespace(output_format="pcm"), plan_of(3, None)))
     assert [len(p) for p in parts] == [480]
 
 
@@ -445,6 +486,14 @@ class FakeService:
         if request.input == "crash":
             raise RuntimeError("model exploded")
         return {"prompt_cache_id": "pc_" + "a" * 32, "prepared": SimpleNamespace(n=2)}
+
+    def to_jyutping(self, request):
+        self.requests.append(request)
+        if request.input == "bad input":
+            raise ValueError("input is too long")
+        if request.input == "crash":
+            raise RuntimeError("model exploded")
+        return {"input": request.input, "normalized_text": "我", "jyutping": "ngo5", "tokens": [{"text": "我", "kind": "zh", "jyutping": "ngo5"}]}
 
     def generate_speech_bytes(self, request, plan):
         pcm = b"\x00\x01" * 2400
@@ -476,7 +525,10 @@ def test_root_and_health_need_no_key(client):
     assert client.get("/").json()["status"] == "running"
     health = client.get("/health")
     assert health.status_code == 200
-    assert health.json() == {"status": "healthy", "model_loaded": True, "device": "cpu", "duration_model": "flow", "prosody": True, "cached_prompts": 2, "version": "1.0.0"}
+    assert health.json() == {
+        "status": "healthy", "model_loaded": True, "device": "cpu", "precision": "fp32", "vocoder_precision": "fp32", "duration_model": "flow", "prosody": True, "cached_prompts": 2,
+        "version": "1.0.0",
+    }  # fmt: skip
     client.fake.loaded = False
     assert client.get("/health").status_code == 503
 
@@ -548,6 +600,14 @@ def test_normalize_loudness_is_a_real_field_that_reaches_the_service(client):
     assert client.post("/v1/audio/speech", json={**BODY, "normalize_loudness": "loud"}, headers=AUTH).status_code == 422
 
 
+def test_trim_edges_is_a_real_field_that_reaches_the_service(client):
+    assert client.post("/v1/audio/speech", json={**BODY, "trim_edges": False}, headers=AUTH).status_code == 200
+    assert client.fake.requests[-1].trim_edges is False
+    assert client.post("/v1/audio/speech", json=BODY, headers=AUTH).status_code == 200
+    assert client.fake.requests[-1].trim_edges is None  # the server's default applies
+    assert client.post("/v1/audio/speech", json={**BODY, "trim_edges": "yes please"}, headers=AUTH).status_code == 422
+
+
 def test_prompt_cache_id_request_and_oversized_body(client, monkeypatch):
     r = client.post("/v1/audio/speech", json={"input": "你好", "prompt_cache_id": "pc_" + "a" * 32}, headers=AUTH)
     assert r.status_code == 200 and client.fake.requests[-1].prompt_audio is None
@@ -587,3 +647,268 @@ def test_real_key_or_disabled_auth_is_accepted():
 def test_wildcard_cors_with_credentials_is_refused():
     with pytest.raises(ValueError):
         APIConfig(cors_allowed_origins=("*",), cors_allow_credentials=True)
+
+
+# ---- Jyutping in the input, and the text-to-Jyutping endpoint ----------------------------------------------------------------------------------------------------
+
+
+def front_end_spy(monkeypatch, **cfg):
+    """The front end replaced by recorders of the `jyutping` flag they were called with (`cfg`: settings of the service)."""
+    import numpy as np
+
+    import api.service as service
+
+    seen = {"prepare": [], "tokens": []}
+
+    def prepare(text, lang, segmentation, normalize, jyutping=False):
+        seen["prepare"].append(jyutping)
+        return text
+
+    def tokens(text, lang, add_blank, jyutping=False):
+        seen["tokens"].append(jyutping)
+        return {"x": np.zeros((1, 2 * len(text) + 1), dtype=np.int64)}
+
+    monkeypatch.setattr(service, "prepare_text", prepare)
+    monkeypatch.setattr(service, "text_tokens", tokens)
+    svc = make_service(**cfg)
+    svc.acoustic = SimpleNamespace(add_blank=True, max_tokens=100)
+    settings = {"flow_steps": 10, "length_scale": 1.0, "dp_temperature": 0.3, "dp_pause_temperature": 1.0, "prosody_temperature": 0.5, "use_prosody": True, "seed": 0}
+    plan = lambda text, input_type="auto": svc._plan_text(text, torch.zeros(1, 192), torch.zeros(1, 80), settings, True, input_type)  # noqa: E731
+    return plan, seen
+
+
+def test_input_type_is_auto_by_default_and_checked():
+    assert SpeechRequest(input="nei5 hou2").input_type == "auto"
+    for value in ("auto", "text", "jyutping", "ssml"):
+        assert SpeechRequest(input="x", input_type=value).input_type == value
+    with pytest.raises(ValueError):
+        SpeechRequest(input="x", input_type="pinyin")
+
+
+def test_auto_reads_syllables_and_text_leaves_the_old_behaviour(monkeypatch):
+    plan, seen = front_end_spy(monkeypatch)
+    plan("我想講 nei5 hou2。")
+    assert seen == {"prepare": [True], "tokens": [True]}
+    seen["prepare"].clear(), seen["tokens"].clear()
+    plan("我想講 nei5 hou2。", "text")
+    assert seen == {"prepare": [False], "tokens": [False]}
+
+
+def test_jyutping_only_input_refuses_anything_else_and_names_it(monkeypatch):
+    plan, seen = front_end_spy(monkeypatch)
+    plan("nei5 hou2， maa1？", "jyutping")
+    assert seen["prepare"] == [True]
+    for text, bad in [("nei5 hello", "hello"), ("nei5 你好嗎", "你好嗎"), ("ngo5 3 hou2", "3")]:
+        with pytest.raises(ValueError, match=f"jyutping.*{bad}"):
+            plan(text, "jyutping")
+
+
+def test_prepare_speech_context_passes_the_input_type_on(monkeypatch):
+    plan, seen = front_end_spy(monkeypatch)
+    svc = make_service()
+    svc._voice = lambda request: ("pc_x", torch.zeros(1, 192), torch.zeros(1, 80))
+    svc.acoustic = SimpleNamespace(add_blank=True, max_tokens=100, has_prosody=True)
+    svc.prepare_speech_context(req(input="nei5 hou2", input_type="jyutping", prompt_audio=b64(CLIP)))
+    svc.prepare_speech_context(req(input="nei5 hou2", input_type="text", prompt_audio=b64(CLIP)))
+    assert seen["prepare"] == [True, False]
+
+
+def test_to_jyutping_service_prepares_the_text_and_returns_tokens_and_the_line(monkeypatch):
+    import api.service as service
+    from api.models import JyutpingRequest
+
+    calls = {}
+    monkeypatch.setattr(service, "prepare_text", lambda text, lang, segmentation, normalize, jyutping=False: calls.setdefault("prepare", (text, normalize, jyutping)) and "我 喺 Zoom")
+    monkeypatch.setattr(service, "text_readings", lambda prepared: [{"text": "我", "kind": "zh", "jyutping": "ngo5"}, {"text": "Zoom", "kind": "en", "jyutping": None}])
+    svc = make_service()
+    out = svc.to_jyutping(JyutpingRequest(input="我喺Zoom"))
+    assert out == {"input": "我喺Zoom", "normalized_text": "我 喺 Zoom", "jyutping": "ngo5 Zoom", "tokens": [{"text": "我", "kind": "zh", "jyutping": "ngo5"}, {"text": "Zoom", "kind": "en", "jyutping": None}]}
+    assert calls["prepare"] == ("我喺Zoom", svc.cfg.text_normalize, True)  # normalisation as configured, typed syllables kept
+    svc.to_jyutping(JyutpingRequest(input="我", normalize_text=False))
+    svc.cfg.max_input_chars = 3
+    svc.to_jyutping(JyutpingRequest(input="好" * 3))  # exactly the limit is fine
+    with pytest.raises(ValueError, match="limit"):
+        svc.to_jyutping(JyutpingRequest(input="好" * 4))
+
+
+def test_jyutping_endpoint_needs_the_key_and_returns_json(client):
+    body = {"input": "我"}
+    assert client.post("/v1/text/jyutping", json=body).status_code == 401
+    r = client.post("/v1/text/jyutping", json=body, headers=AUTH)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/json")
+    assert r.json() == {"input": "我", "normalized_text": "我", "jyutping": "ngo5", "tokens": [{"text": "我", "kind": "zh", "jyutping": "ngo5"}]}
+
+
+def test_jyutping_endpoint_errors_and_validation(client):
+    post = lambda body: client.post("/v1/text/jyutping", json=body, headers=AUTH)  # noqa: E731
+    assert post({"input": "bad input"}).status_code == 400 and post({"input": "bad input"}).json()["detail"] == "input is too long"
+    assert post({"input": "crash"}).status_code == 500
+    assert post({}).status_code == 422 and post({"input": ""}).status_code == 422 and post({"input": "我", "normalize_text": "maybe"}).status_code == 422
+    assert post({"input": "我", "normalize_text": False}).status_code == 200 and client.fake.requests[-1].normalize_text is False
+
+
+def test_speech_request_with_input_type_reaches_the_service(client):
+    assert client.post("/v1/audio/speech", json={**BODY, "input_type": "jyutping"}, headers=AUTH).status_code == 200
+    assert client.fake.requests[-1].input_type == "jyutping"
+    assert client.post("/v1/audio/speech", json={**BODY, "input_type": "pinyin"}, headers=AUTH).status_code == 422
+
+
+# ---- SSML: pauses, rate, volume, pronunciation ------------------------------------------------------------------------------------------------------------
+
+PAUSES = """<speak>
+  你好 <break time="1s"/> 這是停頓一秒鐘後的語音。
+  <break time="500ms"/> 這是停頓半秒鐘後的語音。
+</speak>"""
+
+
+def silence(ms):
+    return b"\x00\x00" * (24 * ms)  # 24 kHz, PCM16: 24 samples of 2 bytes per millisecond
+
+
+def test_the_pauses_of_an_ssml_input_follow_the_chunk_before_them(monkeypatch):
+    plan, seen = front_end_spy(monkeypatch)
+    p = plan(PAUSES)
+    assert [(c.text, c.pause_ms) for c in p.chunks] == [("你好", 1000), ("這是停頓一秒鐘後的語音。", 500), ("這是停頓半秒鐘後的語音。", 0)]
+    assert p.lead_ms == 0
+    assert seen["prepare"] == [True, True, True] and seen["tokens"] == [True, True, True]  # the markup itself never reaches the text front end
+
+
+def test_a_pause_first_is_silence_before_the_speech_and_a_pause_after_marks_only_joins_the_one_before(monkeypatch):
+    plan, _ = front_end_spy(monkeypatch)
+    p = plan('<speak><break time="2s"/>好<break time="1s"/>。<break time="1s"/>好<break time="500ms"/></speak>')
+    assert p.lead_ms == 2000 and [(c.text, c.pause_ms) for c in p.chunks] == [("好", 2000), ("好", 500)]
+    p = plan('<speak><break time="2s"/>。<break time="1s"/>好</speak>')  # marks only between two pauses at the start: both are lead silence
+    assert p.lead_ms == 3000 and [(c.text, c.pause_ms) for c in p.chunks] == [("好", 0)]
+
+
+def test_ssml_with_nothing_to_say_is_refused(monkeypatch):
+    plan, _ = front_end_spy(monkeypatch)
+    for markup in ("<speak/>", '<speak><break time="1s"/></speak>', "<speak>。</speak>"):
+        with pytest.raises(ValueError, match="nothing to read"):
+            plan(markup)
+
+
+def test_input_type_decides_whether_markup_is_ssml(monkeypatch):
+    import api.service as service
+
+    text_seen = []
+    plan, seen = front_end_spy(monkeypatch)
+    inner = service.prepare_text
+    monkeypatch.setattr(service, "prepare_text", lambda text, lang, segmentation, normalize, jyutping=False: text_seen.append((text, jyutping)) or inner(text, lang, segmentation, normalize, jyutping))
+    plan("<speak>你好</speak>")  # auto: a <speak> root is SSML
+    plan("<p>你好</p>", "ssml")  # <p> alone is not told from text by auto, ssml says so
+    assert text_seen == [("你好", True), ("你好", True)]
+    text_seen.clear()
+    plan("<p>你好</p>")
+    plan("<speak>你好</speak>", "text")  # text: never SSML
+    assert text_seen == [("<p>你好</p>", True), ("<speak>你好</speak>", False)]
+
+
+def test_bad_ssml_is_a_value_error_like_any_other_bad_input(monkeypatch):
+    plan, _ = front_end_spy(monkeypatch)
+    for markup, message in [("<speak>好", "malformed"), ("<speak><emphasis>好</emphasis></speak>", "emphasis"), ('<phoneme alphabet="pinyin" ph="ni3">你</phoneme>', "pinyin")]:
+        with pytest.raises(ValueError, match=message):
+            plan(markup)
+
+
+def test_the_break_limits_are_the_servers(monkeypatch):
+    plan, _ = front_end_spy(monkeypatch, max_break_seconds=2, max_total_break_seconds=3)
+    with pytest.raises(ValueError, match="longer than 2 s"):
+        plan('好<break time="3s"/>好')
+    with pytest.raises(ValueError, match="total"):
+        plan('好<break time="2s"/>好<break time="2s"/>好')
+    assert [c.pause_ms for c in plan('好<break time="2s"/>好<break time="1s"/>好').chunks] == [2000, 1000, 0]
+
+
+def test_a_phoneme_goes_to_the_front_end_as_typed_jyutping(monkeypatch):
+    plan, seen = front_end_spy(monkeypatch)
+    p = plan('<speak>你好，<phoneme alphabet="jyutping" ph="zyu3 ji3">注意</phoneme>安全。</speak>', "ssml")
+    assert [c.text for c in p.chunks] == ["你好， zyu3 ji3 安全。"] and seen["prepare"] == [True]
+
+
+def test_prosody_rate_gives_its_chunks_their_own_length_scale(monkeypatch):
+    plan, _ = front_end_spy(monkeypatch)  # the settings of the spy: length scale 1.0
+    p = plan('<speak>正常。<prosody rate="slow">慢啲。</prosody><prosody rate="x-fast">快啲。</prosody></speak>')
+    assert [c.text for c in p.chunks] == ["正常。", "慢啲。", "快啲。"]
+    assert [c.length_scale for c in p.chunks] == [None, pytest.approx(1 / 0.75), pytest.approx(1 / 1.5)]
+    assert [c.volume_db for c in plan('<speak>好<prosody volume="-6dB">細聲</prosody></speak>').chunks] == [0.0, -6.0]
+
+
+def test_the_rate_of_the_markup_adds_to_the_speed_of_the_request(monkeypatch):
+    base = make_service().cfg.length_scale
+    plan = planned(monkeypatch, input='<prosody rate="x-fast">快</prosody>。慢。', speed=2.0)
+    assert plan.length_scale == pytest.approx(base / 2.0)
+    assert plan.chunks[0].length_scale == pytest.approx(base / 2.0 / 1.5) and plan.chunks[1].length_scale is None
+    with pytest.raises(ValueError, match="speed"):  # 4 x 1.5 = 6: more than the 4 a request can ask for
+        planned(monkeypatch, input='<prosody rate="x-fast">快</prosody>', speed=4.0)
+    with pytest.raises(ValueError, match="speed"):  # 0.4 x 0.5 = 0.2: under the 0.25 a request can ask for
+        planned(monkeypatch, input='<prosody rate="x-slow">慢</prosody>', speed=0.4)
+    assert planned(monkeypatch, input='<prosody rate="x-slow">慢</prosody>', speed=0.5).chunks[0].length_scale == pytest.approx(base / 0.25)  # exactly 0.25 is allowed
+
+
+def test_a_chunk_is_synthesised_with_the_length_scale_of_its_own_prosody(monkeypatch):
+    import api.service as service
+
+    seen = []
+    svc = make_service()
+    svc.acoustic = svc.decoder = svc.hift = None
+    svc.device = torch.device("cpu")
+    monkeypatch.setattr(service, "synthesise_wave", lambda *args, seed, **kw: (seen.append((seed, kw["length_scale"])) or sine(0.3), {"frames": 1, "t_acoustic": 0.0, "t_vocoder": 0.0}))
+    plan = plan_of(3, None)
+    plan.length_scale, plan.chunks[1].length_scale = 1.1, 1.5
+    for i in range(3):
+        svc._synthesise(plan, i)
+    assert seen == [(0, 1.1), (1, 1.5), (2, 1.1)]  # the seeds still count chunks of speech, so a pause does not change any chunk's voice
+
+
+def test_prosody_volume_is_applied_after_the_levelling_and_never_clips(monkeypatch):
+    svc = leveled_service(monkeypatch, {0: sine(0.5), 1: sine(0.5), 2: sine(1.2)})
+    plan = plan_of(3, -20.0)
+    plan.chunks[1].volume_db, plan.chunks[2].volume_db = -6.0, 12.0
+    plain, soft, loud = (svc._synthesise(plan, i) for i in range(3))
+    assert dbfs(speech_rms(plain)) == pytest.approx(-20.0, abs=0.1)
+    assert float(soft.abs().max()) == pytest.approx(float(plain.abs().max()) * 10 ** (-6 / 20), rel=1e-4)
+    assert float(loud.abs().max()) == pytest.approx(0.99, abs=1e-6)  # +12 dB on the loudest chunk is lowered to the ceiling, not flattened
+    first_loud = leveled_service(monkeypatch, {0: sine(0.5)})
+    plan = plan_of(1, -20.0)
+    plan.chunks[0].volume_db = -6.0
+    assert dbfs(speech_rms(first_loud._synthesise(plan, 0))) == pytest.approx(-26.0, abs=0.1)  # the level is taken before the volume, so the first chunk's volume is not undone
+    unlevelled = leveled_service(monkeypatch, {0: sine(0.3)})
+    plan = plan_of(1, None)
+    plan.chunks[0].volume_db = 6.0
+    assert float(unlevelled._synthesise(plan, 0).abs().max()) == pytest.approx(0.3 * 10 ** (6 / 20), rel=1e-4)
+
+
+def test_pauses_are_silence_in_the_whole_response_and_in_the_stream(monkeypatch):
+    svc = make_service()
+    calls = []
+    svc._synthesise = lambda plan, i: calls.append(i) or torch.full((1, 240), 0.25)
+    plan = plan_of(2, None)
+    plan.lead_ms, plan.chunks[0].pause_ms, plan.chunks[1].pause_ms = 100, 1000, 500
+    speech = tensor_to_pcm16_bytes(torch.full((1, 240), 0.25))
+    whole = silence(100) + speech + silence(1000) + speech + silence(500)
+    pcm, wav = SimpleNamespace(output_format="pcm"), SimpleNamespace(output_format="wav")
+    assert svc.generate_speech_bytes(pcm, plan) == whole
+    assert svc.generate_speech_bytes(wav, plan) == wav_bytes_from_pcm(whole) and calls == [0, 1, 0, 1]
+    assert list(svc.stream_speech_bytes(pcm, plan)) == [silence(100), speech, silence(1000), speech, silence(500)]
+    assert list(svc.stream_speech_bytes(wav, plan))[0] == wav_header(None)
+
+
+def test_to_jyutping_reads_the_speech_of_ssml_and_leaves_pauses_and_rates_out(monkeypatch):
+    import api.service as service
+    from api.models import JyutpingRequest
+
+    calls = []
+    monkeypatch.setattr(service, "prepare_text", lambda text, lang, segmentation, normalize, jyutping=False: calls.append((text, normalize, jyutping)) or text)
+    monkeypatch.setattr(service, "text_readings", lambda prepared: [])
+    svc = make_service()
+    out = svc.to_jyutping(JyutpingRequest(input=PAUSES))
+    assert calls == [("你好 這是停頓一秒鐘後的語音。 這是停頓半秒鐘後的語音。", svc.cfg.text_normalize, True)]
+    assert out["input"] == PAUSES and out["normalized_text"] == calls[0][0]
+    with pytest.raises(ValueError, match="malformed"):
+        svc.to_jyutping(JyutpingRequest(input="<speak>好"))
+
+
+def test_ssml_input_type_reaches_the_service(client):
+    assert client.post("/v1/audio/speech", json={**BODY, "input": PAUSES, "input_type": "ssml"}, headers=AUTH).status_code == 200
+    assert client.fake.requests[-1].input_type == "ssml" and client.fake.requests[-1].input == PAUSES

@@ -3,7 +3,8 @@
 Endpoints (the first three follow the SoulX-Podcast API, `/v1/audio/speech` is the OpenAI convention):
     GET  /                   name, version, status
     GET  /health             503 until the models are loaded
-    POST /v1/audio/speech    JSON in (text, reference clip as base64), audio out (wav or pcm), optionally streamed
+    POST /v1/audio/speech    JSON in (text or Jyutping, reference clip as base64), audio out (wav or pcm), optionally streamed
+    POST /v1/text/jyutping   JSON in (text), JSON out: the Jyutping reading of every character, as the TTS would read it
 """
 import logging
 import time
@@ -17,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 
 from api.audio import SAMPLE_RATE
 from api.config import config
-from api.models import ErrorResponse, HealthResponse, SpeechRequest
+from api.models import ErrorResponse, HealthResponse, JyutpingRequest, JyutpingResponse, SpeechRequest
 from api.service import PromptCacheMiss, get_service
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -30,7 +31,7 @@ VERSION = "1.0.0"
 async def lifespan(app: FastAPI):
     logger.info("Starting JyutVoice TTS API...")
     config.validate_runtime_security()
-    logger.info("Loading models (CPU)...")
+    logger.info("Loading models (%s)...", config.device)
     service = await run_in_threadpool(get_service)
     if not service.is_loaded():
         raise RuntimeError("Failed to load model")
@@ -139,6 +140,24 @@ async def openai_audio_speech(request: SpeechRequest, _: None = Depends(require_
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error("speech request failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/v1/text/jyutping", response_model=JyutpingResponse, tags=["Text"])
+async def text_to_jyutping(request: JyutpingRequest, _: None = Depends(require_api_key)):
+    """Text to Jyutping: the readings of the TTS front end (number and date reading-out, word segmentation for polyphones, colloquial corrections).
+
+    Returns one token per Chinese character (`kind` zh, with its `jyutping`), English word (`en`, no Jyutping), typed syllable (`jyutping`) and mark, and the whole as one line
+    (`jyutping`) that can be sent back as the `input` of /v1/audio/speech to say exactly that. Authentication as for the speech endpoint.
+    """
+    try:
+        return await run_in_threadpool(get_service().to_jyutping, request)
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error("jyutping request failed: %s", e, exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 

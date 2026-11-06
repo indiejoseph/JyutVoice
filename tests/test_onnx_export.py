@@ -206,3 +206,101 @@ def test_old_manifest_format_is_refused(tmp_path):
     (tmp_path / "manifest.json").write_text(json.dumps({"format": 99}))
     with pytest.raises(ValueError, match="format"):
         osy.OnnxAcousticModel(str(tmp_path))
+
+
+# ---- the flow decoder's estimator (what CosyVoice2 exports for TensorRT / ONNX Runtime) ----------------------------------------------------------------------
+
+def tiny_estimator():
+    from jyutvoice.flow.decoder import CausalConditionalDecoder
+
+    torch.manual_seed(0)
+    est = CausalConditionalDecoder(
+        in_channels=320, out_channels=80, channels=[32], dropout=0.0, attention_head_dim=16, n_blocks=1, num_mid_blocks=1, num_heads=2, act_fn="gelu",
+        static_chunk_size=50, num_decoding_left_chunks=-1,
+    ).eval()  # fmt: skip
+    randomise_zero_init(est)
+    return est
+
+
+def estimator_args(T, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return (torch.randn(2, 80, T, generator=g), torch.ones(2, 1, T), torch.randn(2, 80, T, generator=g), torch.rand(2, generator=g), torch.randn(2, 80, generator=g), torch.randn(2, 80, T, generator=g))
+
+
+def test_estimator_export_has_the_cosyvoice_interface_and_any_length(tmp_path):
+    import onnxruntime as ort
+
+    est = tiny_estimator()
+    path = str(tmp_path / "estimator.onnx")
+    assert export_onnx.export_estimator(est, path, opset=17, atol=1e-3)
+    sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    # the names the TensorRT profile of `--tensorrt` (x, mask, mu, cond) and CosyVoice2's own runtime use
+    assert [i.name for i in sess.get_inputs()] == ["x", "mask", "mu", "t", "spks", "cond"]
+    assert [o.name for o in sess.get_outputs()] == ["estimator_out"]
+    # the length axis is declared dynamic on every tensor that has one (a TensorRT profile needs it), the batch stays 2 (conditional + unconditional pass)
+    for tensor in [i for i in sess.get_inputs() if i.name in ("x", "mask", "mu", "cond")] + list(sess.get_outputs()):
+        assert tensor.shape[0] == 2 and isinstance(tensor.shape[2], str), (tensor.name, tensor.shape)
+    for T in (7, 64, 131, 300):  # odd and even, shorter and longer than the length the graph was traced on (256)
+        args = estimator_args(T, seed=T)
+        with torch.no_grad():
+            ref = est(*args).numpy()
+        out = sess.run(None, {n: a.numpy() for n, a in zip(export_onnx.ESTIMATOR_INPUTS, args)})[0]
+        assert out.shape == ref.shape == (2, 80, T)
+        np.testing.assert_allclose(out, ref, atol=1e-3)
+
+
+def test_estimator_check_fails_when_the_graph_no_longer_matches(tmp_path):
+    est = tiny_estimator()
+    path = str(tmp_path / "estimator.onnx")
+    assert export_onnx.export_estimator(est, path, opset=17, atol=1e-3)
+    assert export_onnx.check_estimator(est, path, atol=1e-3)
+    with torch.no_grad():
+        for p in est.parameters():
+            p.add_(0.05)  # the weights moved on after the export
+    assert not export_onnx.check_estimator(est, path, atol=1e-3)
+
+
+@pytest.mark.skipif(not os.path.exists(os.path.join(ROOT, "pretrained_models", "flow_decoder.pt")), reason="pretrained_models/flow_decoder.pt is not here")
+def test_real_flow_decoder_estimator_exports_and_matches(tmp_path):
+    estimator = export_onnx.load_estimator(os.path.join(ROOT, "configs", "onnx_infer.yaml"), os.path.join(ROOT, "pretrained_models", "flow_decoder.pt"))
+    assert sum(p.numel() for p in estimator.parameters()) > 50e6  # the CosyVoice2 one (71M), not a stand-in
+    assert not estimator.training
+    name, weight = next(iter(estimator.state_dict().items()))  # the checkpoint's weights, not the initial ones
+    assert torch.equal(weight, torch.load(os.path.join(ROOT, "pretrained_models", "flow_decoder.pt"), map_location="cpu")["decoder.estimator." + name])
+    assert export_onnx.export_estimator(estimator, str(tmp_path / "estimator.onnx"), opset=17, atol=1e-3, lengths=(33, 100))
+
+
+@pytest.mark.parametrize("bad_length", export_onnx.ESTIMATOR_LENGTHS)
+def test_estimator_check_looks_at_every_length(tmp_path, bad_length):
+    est = tiny_estimator()
+    path = str(tmp_path / "estimator.onnx")
+    assert export_onnx.export_estimator(est, path, opset=17, atol=1e-3)
+
+    class WrongAt(torch.nn.Module):
+        def forward(self, x, *rest):
+            out = est(x, *rest)
+            return out + 1.0 if x.shape[-1] == bad_length else out
+
+    assert not export_onnx.check_estimator(WrongAt(), path, atol=1e-3)
+
+
+def test_estimator_export_reports_a_mismatch(tmp_path):
+    assert not export_onnx.export_estimator(tiny_estimator(), str(tmp_path / "estimator.onnx"), opset=17, atol=-1.0)  # nothing is within a negative tolerance
+
+
+def test_estimator_check_default_lengths_cover_odd_and_even():
+    lengths = export_onnx.ESTIMATOR_LENGTHS
+    assert len(set(lengths)) >= 2 and any(t % 2 for t in lengths) and any(t % 2 == 0 for t in lengths)
+
+
+@pytest.mark.parametrize("i", [0, 2, 3, 4, 5], ids=["x", "mu", "t", "spks", "cond"])
+def test_estimator_check_feeds_real_values_to_every_input(tmp_path, i):
+    est = tiny_estimator()
+    path = str(tmp_path / "estimator.onnx")
+    assert export_onnx.export_estimator(est, path, opset=17, atol=1e-3)
+
+    class DependsOnInput(torch.nn.Module):
+        def forward(self, *args):
+            return est(*args) + args[i].abs().mean()  # differs from the graph by an amount that is zero only if that input is all zeros
+
+    assert not export_onnx.check_estimator(DependsOnInput(), path, atol=1e-3)

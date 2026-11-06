@@ -120,6 +120,16 @@
     padding: 14px; overflow: auto; font-size: 12.5px; line-height: 1.5;
     max-height: 55vh; white-space: pre; color: var(--text); margin: 0 0 12px;
   }
+  .jy-turn { margin-bottom: 14px; }
+  .jy-turn .tag { display: inline-block; margin-bottom: 2px; }
+  .jy-line { font-size: 20px; line-height: 2.4; }
+  .jy-line ruby { ruby-align: center; ruby-position: over; margin-right: 6px; }
+  .jy-line rt { font-size: 12px; color: var(--accent-2); }
+  .jy-line ruby.en { font-style: italic; }
+  .jy-line ruby.en rt, .jy-line ruby.jyutping rt { color: var(--muted); font-style: normal; }
+  .jy-mark { color: var(--muted); margin-right: 6px; }
+  .jy-norm { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .jy-plain { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: var(--muted); margin-top: 6px; word-break: break-word; }
   .modal-box code, .hint code { background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; font-size: 12px; }
 </style>
 </head>
@@ -149,7 +159,10 @@
   <div class="card">
     <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:center; justify-content:space-between;">
       <label for="text" style="margin-bottom:0;">Text to synthesize</label>
-      <button type="button" class="secondary api-call" id="api-call">API call</button>
+      <div style="display:flex; gap:8px;">
+        <button type="button" class="secondary api-call" id="to-jyutping">To Jyutping</button>
+        <button type="button" class="secondary api-call" id="api-call">API call</button>
+      </div>
     </div>
     <textarea id="text" style="margin-top:12px;" maxlength="5000" placeholder="Type what you want the voice to say…"></textarea>
     <div class="preset-btns" id="examples"><span class="tag" style="margin-top:8px;">Examples:</span></div>
@@ -164,6 +177,7 @@
         <div class="param"><label for="flow_steps">Flow steps</label><input type="number" id="flow_steps" min="1" max="50" step="1" placeholder="10"></div>
         <div class="param"><label for="dp_temperature">Duration noise</label><input type="number" id="dp_temperature" min="0" max="2" step="0.05" placeholder="0.3"></div>
         <div class="param"><label for="prosody_temperature">Prosody noise</label><input type="number" id="prosody_temperature" min="0" max="2" step="0.05" placeholder="0.5"></div>
+        <div class="param"><label for="prosody_strength">Prosody amount</label><input type="number" id="prosody_strength" min="0" max="1" step="0.05" placeholder="0.75"></div>
         <div class="param"><label for="prosody">ProsodyCFM</label>
           <select id="prosody"><option value="" selected>Default (on)</option><option value="true">On</option><option value="false">Off</option></select></div>
         <div class="param"><label for="normalize_text">Read out numbers</label>
@@ -172,7 +186,7 @@
           <select id="stream"><option value="false" selected>No</option><option value="true">Yes</option></select></div>
       </div>
       <p class="hint" style="margin-top:10px;">Leave a box empty to use the server's default (shown grey). The same seed with the same text, voice and settings gives the same audio again; after each take the seed it used is shown, with a button to keep it.
-      Fewer flow steps are faster on a CPU but were not quality-checked (only 10 were). Streaming plays each piece as the API finishes it.</p>
+      Fewer flow steps are faster but were not quality-checked (only 10 were). Streaming plays each piece as the API finishes it.</p>
     </details>
   </div>
 
@@ -181,10 +195,26 @@
       <span class="spin hidden" id="spin"></span>
       <span id="btn-label">Generate speech</span>
     </button>
-    <div class="tag">On a CPU a sentence takes about as long as it lasts.</div>
+    <div class="tag">A sentence takes about as long as it lasts.</div>
   </div>
 
   <div id="status"></div>
+
+  <div class="card hidden" id="jyutping-box" style="margin-top:16px;">
+    <label>Jyutping given to the model</label>
+    <div id="jyutping-turns"></div>
+    <div class="tag" id="jyutping-error" style="color:var(--danger);"></div>
+    <label for="jyutping-edit" style="margin-top:12px;">Editable Jyutping — correct the readings, then Generate</label>
+    <textarea id="jyutping-edit" rows="4" style="min-height:80px;" placeholder="Press “To Jyutping” to fill this in from the text above, then edit."></textarea>
+    <div style="display:flex; gap:12px; margin-top:8px; align-items:center; flex-wrap:wrap;">
+      <label style="display:flex; gap:6px; align-items:center; margin-bottom:0; font-weight:500;">
+        <input type="checkbox" id="use-jyutping" style="width:auto;"> Speak from this Jyutping box
+      </label>
+      <button class="secondary" id="copy-jyutping" style="flex:none;">Copy Jyutping</button>
+      <span class="tag" id="jyutping-copied"></span>
+    </div>
+    <p class="hint">Ticked: Generate speaks the box above instead of the text (syllables as written, English as English; pure-syllable lines are checked strictly and a bad syllable is reported). Unticked: the text is read as usual.</p>
+  </div>
 
   <div class="card audio-box hidden" id="audio-box">
     <label>Output</label>
@@ -249,14 +279,33 @@ const examples = [
   { label: "Code-mixed", t: "我部iPhone冇電，所以要搵個charger先。下晝三點半有個meeting，記得帶laptop同埋notebook。" },
   { label: "Numbers", t: "今日係2026年10月21日，氣溫28度，我買咗3個蘋果，一共$45.5，仲有20%折扣。" },
   { label: "Long text", t: "香港係一個好有特色嘅城市，白天有高樓大廈同繁忙嘅街道，夜晚就有成片璀璨嘅燈火。你可以喺茶餐廳食一碗熱辣辣嘅雲吞麵，之後行去海旁睇維港夜景，感受一下呢個城市獨有嘅節奏。" },
+  // SSML (the API reads it when it holds <speak>, <break>, <prosody>, <phoneme>, <say-as> or <sub>). Written as template literals so the quotes stay as typed;
+  // tests/test_playground.py checks that each one is accepted by the API's parser.
+  { label: "SSML: pauses", t: `<speak>
+  你好 <break time="1s"/> 這是停頓一秒鐘後的語音。
+  <break time="500ms"/> 這是停頓半秒鐘後的語音。
+</speak>` },
+  { label: "SSML: break in text", t: `今日天氣好好。<break time="800ms"/>不如出去行下？` },
+  { label: "SSML: speed & volume", t: `<speak>
+  <prosody rate="slow">呢句講慢啲。</prosody>
+  <prosody rate="fast">呢句講快啲。</prosody>
+  <prosody volume="-6dB">呢句細聲啲。</prosody>
+</speak>` },
+  { label: "SSML: pronunciation", t: `<speak>
+  我個名係 <phoneme alphabet="jyutping" ph="e1 lan2">Alan</phoneme>。
+  電話號碼係 <say-as interpret-as="digits">91234567</say-as>。
+  我住喺 <sub alias="香港">HK</sub>。
+</speak>` },
 ];
 for (const ex of examples) {
   const b = document.createElement("button");
   b.type = "button";
   b.textContent = ex.label;
-  b.onclick = () => { $("text").value = ex.t; };
+  b.onclick = () => { $("text").value = ex.t; resetJyutpingBox(); };
   $("examples").appendChild(b);
 }
+$("text").addEventListener("input", () => { $("use-jyutping").checked = false; });
+$("to-jyutping").addEventListener("click", convertToJyutping);
 
 function setStatus(msg, cls) {
   const s = $("status");
@@ -485,16 +534,17 @@ function readSettings() {
   const flag = (id) => { const v = $(id).value; return v === "" ? undefined : v === "true"; };
   return {
     seed: num("seed", true), speed: num("speed"), flow_steps: num("flow_steps", true),
-    dp_temperature: num("dp_temperature"), prosody_temperature: num("prosody_temperature"),
+    dp_temperature: num("dp_temperature"), prosody_temperature: num("prosody_temperature"), prosody_strength: num("prosody_strength"),
     prosody: flag("prosody"), normalize_text: flag("normalize_text"),
   };
 }
 
 async function generate() {
-  const text = $("text").value.trim();
-  if (!text) { setStatus("Please enter some text to synthesize.", "error"); return; }
+  const { text, input_type } = speechInput();
+  if (!text) { setStatus($("use-jyutping").checked ? "The Jyutping box is empty." : "Please enter some text to synthesize.", "error"); return; }
 
   const payload = { text, stream: $("stream").value === "true", ...readSettings() };
+  if (input_type) payload.input_type = input_type;
   if (voiceMode === "default") {
     payload.voice_id = $("voice-preset").value;
     if (!payload.voice_id) { setStatus("No preset voices are available: upload a reference clip instead.", "error"); return; }
@@ -506,6 +556,13 @@ async function generate() {
 
   if (/\[S[1-4]\]/.test(text)) payload.stream = false;  // turns are made one by one and joined, so there is no single stream
 
+  if (input_type) {
+    jyutpingRun++;  // cancel any in-flight readings fetch that would overwrite the edited box
+    setStatus("Speaking from the Jyutping box" + (input_type === "jyutping" ? " (strict)." : " (mixed with other words)."), "");
+  } else {
+    clearJyutping();
+    showJyutping(text, payload.normalize_text);  // not awaited: the readings usually arrive long before the audio
+  }
   stopPlayback();
   const streaming = payload.stream;
   setBusy(true);
@@ -541,6 +598,133 @@ async function generate() {
   }
 }
 
+// ---- the Jyutping given to the model ----------------------------------------------------------------------------------------------------------------------
+let jyutpingRun = 0;     // a newer take makes the answer of an older one stale
+let jyutpingCopy = "";
+
+// The editable box speaks the Jyutping instead of the text. Pure syllable/mark
+// lines go strictly (a bad syllable is reported naming it); anything with other
+// words goes as auto (syllables still as written, English in English).
+function strictJyutpingOk(s) {
+  const toks = s.split(/\s+/).filter(Boolean);
+  return toks.length > 0 && toks.every((t) => /^[a-z]+[1-6]$/.test(t) || !/[A-Za-z0-9]/.test(t));
+}
+
+function speechInput() {
+  if ($("use-jyutping").checked && $("jyutping-edit").value.trim()) {
+    const t = $("jyutping-edit").value.trim();
+    return { text: t, input_type: strictJyutpingOk(t) ? "jyutping" : "auto" };
+  }
+  return { text: $("text").value.trim() };
+}
+
+function resetJyutpingBox() {
+  $("use-jyutping").checked = false;
+  $("jyutping-edit").value = "";
+  clearJyutping();
+}
+
+function clearJyutping() {
+  jyutpingRun++;
+  jyutpingCopy = "";
+  $("jyutping-turns").textContent = "";
+  $("jyutping-error").textContent = "";
+  $("jyutping-copied").textContent = "";
+  $("jyutping-box").classList.add("hidden");
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function jyutpingTurn(turn, dialogue) {
+  const box = el("div", "jy-turn");
+  if (dialogue) box.appendChild(el("div", "tag", "S" + turn.speaker));
+  const line = el("div", "jy-line");
+  for (const t of turn.tokens || []) {
+    if (t.kind === "mark") { line.appendChild(el("span", "jy-mark", t.text)); continue; }
+    const ruby = el("ruby", t.kind === "zh" ? "" : t.kind);
+    ruby.appendChild(document.createTextNode(t.text));
+    ruby.appendChild(el("rt", "", t.kind === "zh" ? (t.jyutping || "?") : t.kind === "en" ? "EN" : "typed"));
+    line.appendChild(ruby);
+  }
+  box.appendChild(line);
+  const squash = (x) => (x || "").replace(/\s+/g, "");
+  if (turn.normalized_text && squash(turn.normalized_text) !== squash(turn.input)) box.appendChild(el("div", "jy-norm", "after text normalisation: " + turn.normalized_text));
+  box.appendChild(el("div", "jy-plain", turn.jyutping || ""));
+  return box;
+}
+
+async function fetchJyutping(text, normalize) {
+  const body = { text };
+  if (normalize !== undefined) body.normalize_text = normalize;
+  const r = await fetch("/api/jyutping", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+  return j;
+}
+
+function fillJyutpingEdit(j) {
+  $("jyutping-edit").value = j.turns.map((t) => (j.dialogue ? "[S" + t.speaker + "] " : "") + (t.jyutping || "")).join("\n");
+}
+
+function renderJyutping(j) {
+  const box = $("jyutping-turns");
+  box.textContent = "";
+  for (const turn of j.turns) box.appendChild(jyutpingTurn(turn, j.dialogue));
+  jyutpingCopy = j.turns.map((t) => (j.dialogue ? "S" + t.speaker + ": " : "") + (t.jyutping || "")).join("\n");
+  fillJyutpingEdit(j);
+}
+
+async function showJyutping(text, normalize) {
+  const run = ++jyutpingRun;
+  try {
+    renderJyutping(await fetchJyutping(text, normalize));
+  } catch (e) {
+    if (run !== jyutpingRun) return;
+    $("jyutping-turns").textContent = "";
+    $("jyutping-edit").value = "";
+    $("jyutping-error").textContent = "Jyutping unavailable: " + e.message;
+  }
+  $("jyutping-box").classList.remove("hidden");
+}
+
+async function convertToJyutping() {
+  const text = $("text").value.trim();
+  if (!text) { setStatus("Please enter some text first.", "error"); return; }
+  const btn = $("to-jyutping");
+  btn.disabled = true;
+  const run = ++jyutpingRun;
+  try {
+    renderJyutping(await fetchJyutping(text, readSettings().normalize_text));
+    if (run !== jyutpingRun) return;
+    $("jyutping-error").textContent = "";
+    $("jyutping-box").classList.remove("hidden");
+    $("use-jyutping").checked = true;
+    setStatus("Jyutping ready — review and edit the box, then Generate speaks from it.", "ok");
+  } catch (e) {
+    if (run !== jyutpingRun) return;
+    $("jyutping-turns").textContent = "";
+    $("jyutping-edit").value = "";
+    $("jyutping-error").textContent = "Jyutping unavailable: " + e.message;
+    $("jyutping-box").classList.remove("hidden");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("copy-jyutping").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(jyutpingCopy);
+    $("jyutping-copied").textContent = "Copied!";
+  } catch (e) {
+    $("jyutping-copied").textContent = "Copy failed — select and copy manually.";
+  }
+});
+
 $("generate").addEventListener("click", generate);
 $("download").addEventListener("click", () => {
   if (!currentAudioBlob) return;
@@ -556,8 +740,10 @@ $("mode-custom").addEventListener("click", () => setVoiceMode("custom"));
 
 // ---- the API call as a curl command ------------------------------------------------------------------------------------------------------------------------
 function buildCurlPayload() {
-  const payload = { input: $("text").value.trim() || defaultText, prompt_audio: "<base64 of the reference clip>" };
+  const { text, input_type } = speechInput();
+  const payload = { input: text || defaultText, prompt_audio: "<base64 of the reference clip>" };
   for (const [k, v] of Object.entries(readSettings())) if (v !== undefined) payload[k] = v;
+  if (input_type) payload.input_type = input_type;
   if ($("stream").value === "true") { payload.stream = true; payload.format = "pcm"; }
   return payload;
 }

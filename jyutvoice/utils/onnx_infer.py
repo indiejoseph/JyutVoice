@@ -1,5 +1,6 @@
 """What the ONNX command line (infer_onnx.py) and the API (api/service.py) share: the text front end, the speaker x-vector of a clip, and the step from the acoustic
 model's output to a waveform (flow decoder + HiFT vocoder, PyTorch). The acoustic model itself is `jyutvoice.utils.onnx_synth.OnnxAcousticModel`."""
+import contextlib
 import time
 from typing import Callable, Dict, Optional, Tuple
 
@@ -7,6 +8,9 @@ import numpy as np
 import torch
 import torchaudio
 import torchaudio.compliance.kaldi as kaldi
+
+from jyutvoice.utils.edge_trim import trim_pad_edges
+from jyutvoice.utils.onnx_synth import punctuation_ids
 
 SPK_SAMPLE_RATE = 16000  # CAMPPlus
 OUTPUT_SAMPLE_RATE = 24000  # HiFT
@@ -25,10 +29,20 @@ def get_segmenter() -> Callable[[str], list]:
     return _segmenter
 
 
-def prepare_text(text: str, lang: str = "yue", segmentation: str = "pydips", normalize: bool = True) -> str:
+def prepare_text(text: str, lang: str = "yue", segmentation: str = "pydips", normalize: bool = True, jyutping: bool = False) -> str:
     """Raw sentence -> the word-segmented text g2p takes (see jyutvoice.text.text_processor): normalised (numbers, dates, money -> spoken Cantonese), then cut into
-    words with pydips, English phrases whole. `segmentation="given"` leaves the words as written."""
+    words with pydips, English phrases whole. `segmentation="given"` leaves the words as written.
+    `jyutping=True`: Jyutping syllables typed in the text (`nei5 hou2`) are neither normalised nor segmented but kept as separate words (the text between them is prepared as
+    usual, run by run); `text_tokens(..., jyutping=True)` then reads them as syllables."""
     from jyutvoice.text.text_processor import has_chinese, normalize_text, segment_mixed
+
+    if jyutping:
+        from jyutvoice.text.jyutping_input import split_runs
+
+        runs = split_runs(text)
+        if any(kind == "jyutping" for kind, _ in runs):
+            parts = [" ".join(value) if kind == "jyutping" else prepare_text(value.strip(), lang, segmentation, normalize) for kind, value in runs if kind == "jyutping" or value.strip()]
+            return " ".join(p for p in parts if p)
 
     if normalize:
         text = normalize_text(text, lang)
@@ -37,9 +51,11 @@ def prepare_text(text: str, lang: str = "yue", segmentation: str = "pydips", nor
     return text
 
 
-def load_flow_decoder(configs: dict, checkpoint_path: str, device) -> Tuple[torch.nn.Module, torch.nn.Module]:
-    """The CosyVoice2 flow decoder and its speaker layer (what turns the x-vector into the decoder's conditioning) from flow_decoder.pt; `configs` is configs/onnx_infer.yaml."""
+def load_flow_decoder(configs: dict, checkpoint_path: str, device, unpadded_attention: bool = True) -> Tuple[torch.nn.Module, torch.nn.Module]:
+    """The CosyVoice2 flow decoder and its speaker layer (what turns the x-vector into the decoder's conditioning) from flow_decoder.pt; `configs` is configs/onnx_infer.yaml.
+    `unpadded_attention=False` keeps the attention mask (the ONNX export needs it as an input)."""
     decoder = configs["decoder"].eval().to(device)
+    decoder.estimator.unpadded_attention = unpadded_attention  # inference runs one unpadded utterance: the attention mask is all ones and is left out (same output, faster)
     checkpoint = torch.load(checkpoint_path, map_location=device)
     prefix = "decoder."
     decoder.load_state_dict({k[len(prefix):]: v for k, v in checkpoint.items() if k.startswith(prefix)})
@@ -65,16 +81,32 @@ def extract_spk_embedding(spk_model, speech: torch.Tensor) -> torch.Tensor:
     return torch.from_numpy(embedding.reshape(1, -1).astype(np.float32))
 
 
-def synthesise_wave(
-    acoustic, decoder, hift, spk_embed: torch.Tensor, c: torch.Tensor, tokens: Dict[str, np.ndarray], *, device, seed: int, n_timesteps: int = 10, **acoustic_kwargs
-) -> Tuple[torch.Tensor, dict]:
-    """One utterance: tokens (`onnx_synth.text_tokens`) -> waveform (1, T) at 24 kHz.
+def _autocast(device: torch.device, dtype: Optional[torch.dtype]):
+    """torch.autocast to `dtype` on `device` (weights stay as they are, the matrix products and convolutions run in `dtype`); nothing for None."""
+    return contextlib.nullcontext() if dtype is None else torch.autocast(device_type=device.type, dtype=dtype)
 
-    `spk_embed` (1, 192) is the L2-normalised x-vector, `c` the decoder's conditioning from it (the speaker layer applied to `spk_embed`). `seed` seeds the sampling of
-    the acoustic model (durations, ProsodyCFM) and the vocoder's source noise (`torch.manual_seed`); the flow decoder's own noise is a buffer that CausalConditionalCFM fills
-    with seed 0 when it is built, the same in every run. So the same seed gives the same waveform in any process (with the same number of threads: sums are not associative);
-    `acoustic_kwargs` go to `OnnxAcousticModel.__call__` (length_scale, dp_temperature, ...).
-    Returns the waveform and {"frames", "t_acoustic", "t_vocoder"} (frames of the mel, seconds spent in each part)."""
+
+def _sync(device: torch.device) -> None:
+    """CUDA runs asynchronously: wait for it before reading the clock."""
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def synthesise_wave(
+    acoustic, decoder, hift, spk_embed: torch.Tensor, c: torch.Tensor, tokens: Dict[str, np.ndarray], *, device, seed: int, n_timesteps: int = 10,
+    decoder_dtype: Optional[torch.dtype] = None, vocoder_dtype: Optional[torch.dtype] = None, trim_edges: bool = True, **acoustic_kwargs
+) -> Tuple[torch.Tensor, dict]:
+    """One utterance: tokens (`onnx_synth.text_tokens`) -> waveform (1, T) at 24 kHz, float32, on `device`.
+
+    `spk_embed` (1, 192) is the L2-normalised x-vector (a CPU tensor: the acoustic model takes numpy), `c` the decoder's conditioning from it (the speaker layer applied to
+    `spk_embed`, on `device`). `seed` seeds the sampling of the acoustic model (durations, ProsodyCFM) and the vocoder's source noise (`torch.manual_seed`); the flow decoder's
+    own noise is a buffer that CausalConditionalCFM fills with seed 0 when it is built, the same in every run. So the same seed gives the same waveform in any process on the
+    same device (with the same number of threads: sums are not associative; a GPU draws the vocoder's noise from its own generator, so its waveform differs from the CPU's
+    for the same seed, its mel does not); `acoustic_kwargs` go to `OnnxAcousticModel.__call__` (length_scale, dp_temperature, ...).
+    `decoder_dtype` / `vocoder_dtype` (torch.bfloat16, torch.float16 or None for float32) run the flow decoder / the vocoder under autocast: a gain on a GPU only.
+    `trim_edges` silences the pad frames before the first and after the last sound, which the decoder renders as a voice-dependent noise floor (heard as a breath at the end of the
+    chunk): see jyutvoice.utils.edge_trim. Returns the waveform and {"frames", "trimmed_frames", "t_acoustic", "t_decoder", "t_vocoder"} (frames of the mel; the frames silenced at the
+    start and at the end; seconds spent in the acoustic model, in the flow decoder, and in the flow decoder plus vocoder together)."""
     t0 = time.time()
     res = acoustic(tokens["x"], tokens["lang"], tokens["tone"], tokens["word_pos"], tokens["syllable_pos"], spk_embed.numpy(), seed=seed, **acoustic_kwargs)
     t_acoustic = time.time() - t0
@@ -82,8 +114,14 @@ def synthesise_wave(
     t0 = time.time()
     torch.manual_seed(seed)
     with torch.no_grad():
-        mel, _ = decoder(
-            mu=mu_y, mask=torch.ones(1, 1, mu_y.shape[-1], device=device), spks=c, cond=torch.zeros_like(mu_y), n_timesteps=n_timesteps, temperature=1.0, streaming=False,
-        )  # fmt: skip
-        wav, _ = hift.inference(mel)
-    return wav, {"frames": int(mu_y.shape[-1]), "t_acoustic": t_acoustic, "t_vocoder": time.time() - t0}
+        with _autocast(device, decoder_dtype):
+            mel, _ = decoder(
+                mu=mu_y, mask=torch.ones(1, 1, mu_y.shape[-1], device=device), spks=c, cond=torch.zeros_like(mu_y), n_timesteps=n_timesteps, temperature=1.0, streaming=False,
+            )  # fmt: skip
+        _sync(device)
+        t_decoder = time.time() - t0
+        with _autocast(device, vocoder_dtype):
+            wav, _ = hift.inference(mel)
+        _sync(device)
+    wav, trimmed = trim_pad_edges(wav.float(), res.counts, tokens["x"][0], punctuation_ids()) if trim_edges else (wav.float(), (0, 0))
+    return wav, {"frames": int(mu_y.shape[-1]), "trimmed_frames": trimmed, "t_acoustic": t_acoustic, "t_decoder": t_decoder, "t_vocoder": time.time() - t0}

@@ -116,6 +116,7 @@ class JyutVoiceTTS(BaseLightningClass):
         dp_pause_temperature=None,
         dp_pause_mask=None,
         use_prosody=True,
+        prosody_strength=0.75,
         prosody_kwargs=None,
     ):
         """
@@ -260,7 +261,7 @@ class JyutVoiceTTS(BaseLightningClass):
             1, 2
         )  # B, n_feats, T_mel
 
-        if self.prosody_cfm is not None and use_prosody:  # `use_prosody=False` keeps the encoder's mean; `prosody_kwargs` = n_steps / cfg_scale / temperature
+        if self.prosody_cfm is not None and use_prosody and prosody_strength > 0.0:  # `use_prosody=False` or strength 0 keeps the encoder's mean; `prosody_kwargs` = n_steps / cfg_scale / temperature
             h_text_y = torch.matmul(
                 attn.squeeze(1).transpose(1, 2), x_enc.transpose(1, 2)
             ).transpose(1, 2)
@@ -272,6 +273,7 @@ class JyutVoiceTTS(BaseLightningClass):
 
                     self._mark_table = mark_class_table(symbols)
                 mark_kwargs["mark_y"], mark_kwargs["dist_y"] = mark_features(x, attn, self._mark_table)
+            mu_mean = mu_y
             mu_y = self.prosody_cfm(
                 mu_y=mu_y,
                 h_text_y=h_text_y,
@@ -281,6 +283,8 @@ class JyutVoiceTTS(BaseLightningClass):
                 **mark_kwargs,
                 **(prosody_kwargs or {}),
             )
+            if prosody_strength < 1.0:  # dial the detail back towards the phone mean: 0 = encoder mean, 1 = full ProsodyCFM
+                mu_y = mu_mean * (1.0 - prosody_strength) + mu_y * prosody_strength
 
         encoder_outputs = mu_y[:, :, :y_max_length]
 

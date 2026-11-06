@@ -1,6 +1,7 @@
 """Playground for the JyutVoice API: a web page plus the small proxy behind it. Standard library only.
 
-The proxy exists so the browser never sees the API key: the page posts to /api/synthesize, which adds the Bearer key and calls POST /v1/audio/speech of the API.
+The proxy exists so the browser never sees the API key: the page posts to /api/synthesize, which adds the Bearer key and calls POST /v1/audio/speech of the API
+(and to /api/jyutping, which calls POST /v1/text/jyutping so the page can show the readings the model is given).
 It also turns preset voices (voices/voices.json) into reference clips, cuts [S1]..[S4] dialogues into turns (the API reads one voice per call, so each turn is one call
 and the turns are joined with a short pause), draws a seed when the page sends none (and reports it in X-Seed so a good take can be reproduced), and relays streams.
 
@@ -25,7 +26,7 @@ LOCAL_VOICES_DIR = os.path.join(HERE, "voices.local")  # git-ignored: clips that
 INDEX_PATH = os.path.join(HERE, "index.html")
 
 # Settings of the model the page may set; everything else in a request is dropped (the key and the API's own routing fields stay the proxy's business).
-SETTINGS = ("speed", "flow_steps", "dp_temperature", "prosody_temperature", "prosody", "normalize_text")
+SETTINGS = ("speed", "flow_steps", "dp_temperature", "prosody_temperature", "prosody_strength", "prosody", "normalize_text", "input_type")
 TURN_RE = re.compile(r"\[S([1-4])\]")
 TURN_GAP_S = 0.25
 # The API draws chunk i of a text with seed + i, so the turns of a dialogue start this far apart to never share a chunk seed.
@@ -107,12 +108,12 @@ class Playground:
         self.public_api_url = (public_api_url or api_url).rstrip("/")
         self.max_body = max_body
 
-    def open_api(self, payload):
-        """The open response of POST /v1/audio/speech; ApiError (with the API's status and message) when it fails."""
+    def open_api(self, payload, path="/v1/audio/speech"):
+        """The open response of POST `path` of the API (speech by default); ApiError (with the API's status and message) when it fails."""
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        req = urllib.request.Request(f"{self.api_url}/v1/audio/speech", data=json.dumps(payload).encode(), headers=headers, method="POST")
+        req = urllib.request.Request(f"{self.api_url}{path}", data=json.dumps(payload).encode(), headers=headers, method="POST")
         try:
             return urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT_S)
         except urllib.error.HTTPError as e:
@@ -180,7 +181,8 @@ def make_server(api_url, api_key="", host="127.0.0.1", port=8898, voices_dir=VOI
                 self.send_error_json(404, "not found")
 
         def do_POST(self):
-            if self.path != "/api/synthesize":
+            handle = {"/api/synthesize": self.synthesize, "/api/jyutping": self.jyutping}.get(self.path)
+            if handle is None:
                 self.send_error_json(404, "not found")
                 return
             length = int(self.headers.get("Content-Length") or 0)
@@ -197,7 +199,7 @@ def make_server(api_url, api_key="", host="127.0.0.1", port=8898, voices_dir=VOI
                 return
             self.streaming = False
             try:
-                self.synthesize(request)
+                handle(request)
             except ApiError as e:
                 self.send_error_json(e.status, e.message)
             except Exception as e:
@@ -205,6 +207,36 @@ def make_server(api_url, api_key="", host="127.0.0.1", port=8898, voices_dir=VOI
                     self.close_connection = True
                 else:
                     self.send_error_json(500, f"internal error: {type(e).__name__}: {e}")
+
+        # ---- the Jyutping of a take
+
+        def jyutping(self, request):
+            """The readings the TTS is given for the text of a take, from POST /v1/text/jyutping of the API (one call per turn of a dialogue, the [S#] markers left out), so
+            the page can show what the model will say: {"dialogue": bool, "turns": [{"speaker", "input", "normalized_text", "jyutping", "tokens"}]}."""
+            text = request.get("text")
+            text = text.strip() if isinstance(text, str) else ""
+            if not text:
+                raise ApiError(400, "text is required")
+            turns = split_turns(text)
+            dialogue = turns is not None
+            if dialogue and not turns:
+                raise ApiError(400, "no text after the [S#] markers")
+            out = []
+            for i, (speaker, turn_text) in enumerate(turns if dialogue else [(1, text)]):
+                payload = {"input": turn_text}
+                if request.get("normalize_text") is not None:
+                    payload["normalize_text"] = request["normalize_text"]
+                try:
+                    with app.open_api(payload, "/v1/text/jyutping") as r:
+                        answer = json.loads(r.read().decode())
+                    if not isinstance(answer, dict):
+                        raise ValueError("not an object")
+                except ApiError as e:
+                    raise ApiError(e.status, f"turn {i + 1} (S{speaker}): {e.message}" if dialogue else e.message)
+                except ValueError:
+                    raise ApiError(502, "the TTS API did not return JSON" + (f" for turn {i + 1} (S{speaker})" if dialogue else ""))
+                out.append({"speaker": speaker, **{k: answer.get(k) for k in ("input", "normalized_text", "jyutping", "tokens")}})
+            self.send_json(200, {"dialogue": dialogue, "turns": out})
 
         # ---- synthesis
         def payload_of(self, request, text, reference, seed, stream):

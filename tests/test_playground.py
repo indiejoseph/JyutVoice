@@ -5,7 +5,9 @@ import importlib.util
 import io
 import json
 import os
+import re
 import socket
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -15,6 +17,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from jyutvoice.text.ssml import Pause, Speech, is_ssml, parse_ssml  # noqa: E402
+
 PLAYGROUND = os.path.join(ROOT, "playground")
 _spec = importlib.util.spec_from_file_location("playground_server", os.path.join(PLAYGROUND, "server.py"))
 playground = importlib.util.module_from_spec(_spec)
@@ -280,9 +286,10 @@ def test_seed_zero_is_a_real_seed(pg, stub):
 
 def test_only_the_models_settings_are_forwarded(pg, stub):
     pg.post({"text": "你好", "voice_id": "yue-low-1", "seed": 1, "speed": 0.9, "flow_steps": 5, "dp_temperature": 0.4, "prosody_temperature": 0.6, "prosody": False,
-             "normalize_text": False, "temperature": 9, "api_key": "x", "model": "other", "format": "pcm", "prompt_cache_id": "pc_other"})
+             "normalize_text": False, "input_type": "jyutping", "temperature": 9, "api_key": "x", "model": "other", "format": "pcm", "prompt_cache_id": "pc_other"})
     sent = stub.requests[0]["json"]
     assert (sent["speed"], sent["flow_steps"], sent["dp_temperature"], sent["prosody_temperature"], sent["prosody"], sent["normalize_text"]) == (0.9, 5, 0.4, 0.6, False, False)
+    assert sent["input_type"] == "jyutping"
     assert not {"temperature", "api_key", "prompt_cache_id"} & set(sent)
     assert sent["model"] == "jyutvoice" and sent["format"] == "wav"
 
@@ -513,6 +520,149 @@ def test_an_unexpected_failure_is_a_json_500_and_the_server_keeps_serving(pg, st
     assert pg.post({"text": "你好", "voice_id": "yue-low-1"})[0] == 200
 
 
+# ---- the Jyutping of a take -------------------------------------------------------------------------------------------------------------------------------
+
+
+def jyutping_reply(text, jyutping, normalized=None):
+    """The API's answer of POST /v1/text/jyutping for `text`: one zh token per character, in order."""
+    body = {
+        "input": text, "normalized_text": normalized or text, "jyutping": jyutping,
+        "tokens": [{"text": c, "kind": "zh", "jyutping": syl} for c, syl in zip(text, jyutping.split())],
+    }
+    return {"status": 200, "body": json.dumps(body, ensure_ascii=False).encode(), "headers": {"Content-Type": "application/json"}}
+
+
+def post_jyutping(pg, body):
+    return pg.request("POST", "/api/jyutping", body)
+
+
+def test_jyutping_is_asked_of_the_api_with_the_key_and_the_text_stripped(pg, stub):
+    stub.replies.append(jyutping_reply("你好", "nei5 hou2"))
+    status, headers, out = post_jyutping(pg, {"text": "  你好  "})
+    assert status == 200 and headers["Content-Type"].startswith("application/json")
+    assert stub.requests == [{"method": "POST", "path": "/v1/text/jyutping", "auth": f"Bearer {KEY}", "json": {"input": "你好"}}]
+    assert json.loads(out) == {"dialogue": False, "turns": [{
+        "speaker": 1, "input": "你好", "normalized_text": "你好", "jyutping": "nei5 hou2",
+        "tokens": [{"text": "你", "kind": "zh", "jyutping": "nei5"}, {"text": "好", "kind": "zh", "jyutping": "hou2"}],
+    }]}
+    assert KEY.encode() not in out
+
+
+def test_the_normalised_text_and_every_token_kind_reach_the_page(pg, stub):
+    body = {"input": "我喺Zoom開會2點", "normalized_text": "我 喺 Zoom 開會 兩 點", "jyutping": "ngo5 hai2 Zoom hoi1 wui5 loeng5 dim2",
+            "tokens": [{"text": "Zoom", "kind": "en", "jyutping": None}, {"text": "nei5", "kind": "jyutping", "jyutping": "nei5"}, {"text": "，", "kind": "mark", "jyutping": None}]}
+    stub.replies.append({"status": 200, "body": json.dumps(body, ensure_ascii=False).encode(), "headers": {"Content-Type": "application/json"}})
+    turn = json.loads(post_jyutping(pg, {"text": "我喺Zoom開會2點"})[2])["turns"][0]
+    assert turn["normalized_text"] == "我 喺 Zoom 開會 兩 點" and turn["jyutping"].startswith("ngo5 hai2 Zoom")
+    assert [t["kind"] for t in turn["tokens"]] == ["en", "jyutping", "mark"]
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_the_normalise_setting_of_the_take_is_passed_on(pg, stub, value):
+    stub.replies.append(jyutping_reply("你好", "nei5 hou2"))
+    post_jyutping(pg, {"text": "你好", "normalize_text": value})
+    assert stub.requests[0]["json"] == {"input": "你好", "normalize_text": value}
+
+
+def test_a_normalise_setting_left_out_is_not_sent(pg, stub):
+    stub.replies.append(jyutping_reply("你好", "nei5 hou2"))
+    post_jyutping(pg, {"text": "你好", "normalize_text": None})
+    assert stub.requests[0]["json"] == {"input": "你好"}
+
+
+def test_a_dialogue_gets_one_reading_per_turn_without_the_markers(pg, stub):
+    stub.replies += [jyutping_reply("你好", "nei5 hou2"), jyutping_reply("再見", "zoi3 gin3")]
+    status, _, out = post_jyutping(pg, {"text": "[S1]你好[S2]再見"})
+    got = json.loads(out)
+    assert status == 200 and got["dialogue"] is True
+    assert [r["json"]["input"] for r in stub.requests] == ["你好", "再見"]
+    assert [(t["speaker"], t["jyutping"]) for t in got["turns"]] == [(1, "nei5 hou2"), (2, "zoi3 gin3")]
+
+
+@pytest.mark.parametrize("body", [{}, {"text": ""}, {"text": "   "}, {"text": 5}, {"text": None}, {"input": "你好"}])
+def test_text_is_required_and_nothing_is_asked_of_the_api_without_it(pg, stub, body):
+    status, _, out = post_jyutping(pg, body)
+    assert status == 400 and "text is required" in json.loads(out)["error"] and stub.requests == []
+
+
+def test_markers_without_text_are_a_400(pg, stub):
+    status, _, out = post_jyutping(pg, {"text": "[S1] [S2]"})
+    assert status == 400 and "no text after" in json.loads(out)["error"] and stub.requests == []
+
+
+@pytest.mark.parametrize("reply, status, fragment", [
+    ({"status": 400, "body": b'{"detail": "input is 9000 characters, the limit is 5000"}'}, 400, "the limit is 5000"),
+    ({"status": 500, "body": b'{"error": "internal_error", "message": "boom"}'}, 500, "boom"),
+    ({"status": 502, "body": b"<html>bad gateway</html>"}, 502, "bad gateway"),
+])
+def test_errors_of_the_api_reach_the_page_as_one_message_here_too(pg, stub, reply, status, fragment):
+    stub.replies.append({**reply, "headers": {"Content-Type": "application/json"}})
+    got, _, out = post_jyutping(pg, {"text": "你好"})
+    assert got == status and fragment in json.loads(out)["error"] and "turn" not in json.loads(out)["error"]
+
+
+def test_the_failing_turn_of_a_dialogue_is_named(pg, stub):
+    stub.replies += [jyutping_reply("你好", "nei5 hou2"), {"status": 400, "body": b'{"detail": "bad input"}', "headers": {"Content-Type": "application/json"}}]
+    status, _, out = post_jyutping(pg, {"text": "[S1]你好[S3]再見"})
+    assert status == 400 and json.loads(out)["error"] == "turn 2 (S3): bad input"
+
+
+def test_an_answer_that_is_not_json_is_a_502(pg, stub):
+    stub.replies.append({"status": 200, "body": b"<html>not json</html>", "headers": {"Content-Type": "text/html"}})
+    status, _, out = post_jyutping(pg, {"text": "你好"})
+    assert status == 502 and "did not return JSON" in json.loads(out)["error"]
+
+
+@pytest.mark.parametrize("body", [b"[1, 2]", b'"nei5 hou2"', b"null", b"7"])
+def test_json_that_is_not_an_object_is_a_502_not_a_crash(pg, stub, body):
+    stub.replies.append({"status": 200, "body": body, "headers": {"Content-Type": "application/json"}})
+    status, _, out = post_jyutping(pg, {"text": "你好"})
+    assert status == 502 and "did not return JSON" in json.loads(out)["error"]
+
+
+def test_a_dialogue_turn_that_is_not_json_is_named(pg, stub):
+    stub.replies += [jyutping_reply("你好", "nei5 hou2"), {"status": 200, "body": b"<html>x</html>", "headers": {"Content-Type": "text/html"}}]
+    status, _, out = post_jyutping(pg, {"text": "[S1]你好[S2]再見"})
+    assert status == 502 and "turn 2 (S2)" in json.loads(out)["error"]
+
+
+def test_a_rejected_key_is_not_leaked_by_the_jyutping_route_either(pg, stub):
+    stub.replies.append({"status": 401, "body": b'{"detail": "Invalid API key"}', "headers": {"Content-Type": "application/json"}})
+    status, _, out = post_jyutping(pg, {"text": "你好"})
+    message = json.loads(out)["error"]
+    assert status == 502 and "API key" in message and KEY not in message
+
+
+def test_jyutping_of_an_unreachable_api_is_a_502():
+    p = Playground("http://127.0.0.1:9")
+    try:
+        status, _, out = post_jyutping(p, {"text": "你好"})
+    finally:
+        p.close()
+    assert status == 502 and "cannot reach the TTS API" in json.loads(out)["error"]
+
+
+def test_the_jyutping_route_checks_the_body_like_the_synthesis_route(stub):
+    p = Playground(stub.url, max_body=100)
+    try:
+        assert post_jyutping(p, {"text": "你好" * 100})[0] == 413
+        assert p.request("POST", "/api/jyutping", raw=b"{nope")[0] == 400
+        assert p.request("POST", "/api/jyutping", raw=b"[1]")[0] == 400
+    finally:
+        p.close()
+    assert stub.requests == []
+
+
+def test_jyutping_is_only_a_post(pg, stub):
+    assert pg.get("/api/jyutping")[0] == 404 and stub.requests == []
+
+
+def test_the_page_asks_for_the_jyutping_of_every_take_and_has_a_place_for_it(pg):
+    status, _, body = pg.get("/")
+    page = body.decode()
+    assert status == 200 and "/api/jyutping" in page and 'id="jyutping-box"' in page and 'id="jyutping-turns"' in page and KEY not in page
+
+
 # ---- the page and its helpers -----------------------------------------------------------------------------------------------------------------------------
 
 
@@ -542,3 +692,60 @@ def test_the_page_tells_the_curl_example_where_the_api_is_and_never_the_key(stub
 def test_the_page_is_served_at_the_root(pg):
     status, headers, body = pg.get("/")
     assert status == 200 and headers["Content-Type"].startswith("text/html") and b"<title>" in body
+
+
+# ---- SSML -------------------------------------------------------------------------------------------------------------------------------------------------------
+# The API reads SSML (see api/API.md); the proxy must not touch it, and the page's examples must be markup the API accepts.
+
+PAUSES = '<speak>\n  你好 <break time="1s"/> 這是停頓一秒鐘後的語音。\n  <break time="500ms"/> 這是停頓半秒鐘後的語音。\n</speak>'
+
+
+def ssml_examples():
+    """(label, markup) of the example buttons of the page that are SSML."""
+    page = open(os.path.join(PLAYGROUND, "index.html"), encoding="utf-8").read()
+    return re.findall(r'\{ label: "(SSML[^"]*)", t: `([^`]*)` \}', page)
+
+
+def test_ssml_reaches_the_api_as_typed_and_is_not_taken_for_a_dialogue(pg, stub):
+    status, _, _ = pg.post({"text": f"\n  {PAUSES}  \n", "voice_id": "yue-low-1", "seed": 1})
+    assert status == 200 and len(stub.requests) == 1
+    assert stub.requests[0]["json"]["input"] == PAUSES
+
+
+def test_the_jyutping_of_ssml_is_asked_of_the_api_with_the_markup_untouched(pg, stub):
+    stub.replies.append(jyutping_reply("你好", "nei5 hou2"))
+    assert post_jyutping(pg, {"text": PAUSES})[0] == 200
+    assert stub.requests[0]["json"] == {"input": PAUSES}
+
+
+def test_the_page_has_ssml_example_buttons():
+    assert len(ssml_examples()) >= 3
+
+
+def test_every_ssml_example_of_the_page_is_accepted_by_the_apis_parser_and_detected_as_ssml():
+    for label, markup in ssml_examples():
+        parse_ssml(markup)  # raises SSMLError for what the API would answer with a 400
+        assert is_ssml(markup), label
+
+
+def test_there_is_an_example_of_a_break_written_inside_plain_text_without_speak():
+    found = [markup for label, markup in ssml_examples() if label == "SSML: break in text"]
+    assert len(found) == 1 and "<speak" not in found[0]
+    assert is_ssml(found[0])  # the API finds a lone <break> without any wrapper
+    items = parse_ssml(found[0])
+    assert [type(i) for i in items] == [Speech, Pause, Speech] and items[1].ms == 800
+
+
+def test_the_first_ssml_example_is_the_pause_example_a_second_then_half_a_second():
+    label, markup = ssml_examples()[0]
+    assert [i.ms for i in parse_ssml(markup) if isinstance(i, Pause)] == [1000, 500], label
+
+
+def test_the_ssml_examples_together_show_pauses_speed_volume_and_pronunciation():
+    items = [i for _, markup in ssml_examples() for i in parse_ssml(markup)]
+    speech = [i for i in items if isinstance(i, Speech)]
+    assert any(isinstance(i, Pause) for i in items)
+    assert any(i.rate != 1.0 for i in speech) and any(i.volume_db != 0.0 for i in speech)
+    markup = "".join(m for _, m in ssml_examples())
+    for tag in ("phoneme", "say-as", "sub"):
+        assert f"<{tag} " in markup, tag

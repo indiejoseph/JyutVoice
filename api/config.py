@@ -1,7 +1,10 @@
 """API configuration, from environment variables (docker/docker-compose.yml sets them)."""
 import os
+import re
 from dataclasses import dataclass
 from typing import Optional
+
+PRECISIONS = ("fp32", "bf16", "fp16")
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -23,7 +26,14 @@ class APIConfig:
     pretrained_dir: str = os.getenv("PRETRAINED_DIR", "pretrained_models")
     decoder_config: str = os.getenv("DECODER_CONFIG", "configs/onnx_infer.yaml")
 
-    # CPU threads: the flow decoder and the vocoder (PyTorch) take almost all of the time; 0 leaves PyTorch's default (all cores)
+    # Where the flow decoder and the vocoder (PyTorch) run: "cpu", "cuda" or "cuda:N" (the GPU image, docker/docker-compose.gpu.yml; the small ONNX acoustic model stays on the CPU).
+    # PRECISION: "fp32", or "bf16" / "fp16" to run the flow decoder under torch.autocast (weights stay fp32, the Euler state stays fp32); VOCODER_PRECISION does the same for HiFT.
+    # Only a GPU gains from them: a CPU without bf16/fp16 hardware is 4-6x slower.
+    device: str = os.getenv("DEVICE", "cpu")
+    precision: str = os.getenv("PRECISION", "fp32")
+    vocoder_precision: str = os.getenv("VOCODER_PRECISION", "fp32")
+
+    # CPU threads: on the CPU the flow decoder and the vocoder (PyTorch) take almost all of the time; 0 leaves PyTorch's default (all cores)
     torch_threads: int = int(os.getenv("TORCH_NUM_THREADS", "0"))
     onnx_threads: int = int(os.getenv("ONNX_NUM_THREADS", "2"))
 
@@ -36,6 +46,10 @@ class APIConfig:
     # Reference audio: base64 (raw or a data: URI) in the request; file:// only under PROMPT_AUDIO_ROOT (unset: not accepted)
     prompt_audio_root: Optional[str] = os.getenv("PROMPT_AUDIO_ROOT") or None
     prompt_cache_size: int = int(os.getenv("PROMPT_CACHE_SIZE", "64"))
+    # File backing of the voice cache: reference clips are stored by content hash, so a
+    # prompt_cache_id survives process restarts (a miss is still a 404: resend prompt_audio).
+    # Container-local /tmp is lost on recreate: mount a volume here to keep it.
+    prompt_cache_dir: str = os.getenv("PROMPT_CACHE_DIR", "") or "/tmp/jyutvoice-prompts"
     max_prompt_bytes: int = int(os.getenv("MAX_PROMPT_BYTES", str(20 * 1024 * 1024)))
     prompt_min_seconds: float = float(os.getenv("PROMPT_MIN_SECONDS", "0.5"))
     prompt_max_seconds: float = float(os.getenv("PROMPT_MAX_SECONDS", "30"))
@@ -45,18 +59,26 @@ class APIConfig:
     max_input_chars: int = int(os.getenv("MAX_INPUT_CHARS", "5000"))
     max_chunk_chars: int = int(os.getenv("MAX_CHUNK_CHARS", "100"))  # sentences are packed into chunks of at most this many characters, one synthesis each
     text_normalize: bool = _env_bool("TEXT_NORMALIZE", True)
+    # SSML <break>: silence needs no synthesis, but it is memory and bandwidth. The longest single break, and all the breaks of one request together.
+    max_break_seconds: float = float(os.getenv("MAX_BREAK_SECONDS", "10"))
+    max_total_break_seconds: float = float(os.getenv("MAX_TOTAL_BREAK_SECONDS", "60"))
 
     # Loudness: without a decoder prompt the vocoder's level swings 12 dB with the voice (speech RMS -9.8 ... -21.7 dBFS) and clips for some; the speech of each request is
     # levelled to this (the prompted demo renders sit at about -20.5), by one gain per request so that streamed chunks do not step
     normalize_loudness: bool = _env_bool("NORMALIZE_LOUDNESS", True)
     output_level_dbfs: float = float(os.getenv("OUTPUT_LEVEL_DBFS", "-20"))
 
-    # Synthesis defaults (a request can override flow_steps, speed, seed, prosody, normalize_text, normalize_loudness, dp_temperature, prosody_temperature)
+    # The pad frames before the first and after the last sound are a voice-dependent noise floor (a breath at the end of a chunk for the default female voice): silenced
+    # unless this is false (jyutvoice/utils/edge_trim.py)
+    trim_edges: bool = _env_bool("TRIM_EDGES", True)
+
+    # Synthesis defaults (a request can override flow_steps, speed, seed, prosody, normalize_text, normalize_loudness, trim_edges, dp_temperature, prosody_temperature)
     flow_steps: int = int(os.getenv("FLOW_STEPS", "10"))  # flow decoder steps: on a CPU the cost is linear in it (5 took 0.6 of the time of 10)
     length_scale: float = float(os.getenv("LENGTH_SCALE", "1.1"))  # 1.0 renders the English-capable model about 10% faster than the teacher (median length ratio 0.90), 1.1 matches it (0.99)
     dp_temperature: float = float(os.getenv("DP_TEMPERATURE", "0.3"))
     dp_pause_temperature: float = float(os.getenv("DP_PAUSE_TEMPERATURE", "1.0"))
     prosody_temperature: float = float(os.getenv("PROSODY_TEMPERATURE", "0.5"))
+    prosody_strength: float = float(os.getenv("PROSODY_STRENGTH", "0.75"))
     warmup: bool = _env_bool("WARMUP", True)
 
     # Service
@@ -66,6 +88,11 @@ class APIConfig:
     def __post_init__(self):
         if "*" in self.cors_allowed_origins and self.cors_allow_credentials:
             raise ValueError("CORS_ALLOW_CREDENTIALS=true cannot be used with CORS_ALLOWED_ORIGINS=*")
+        if not re.fullmatch(r"cpu|cuda(:\d+)?", self.device):
+            raise ValueError(f"DEVICE must be cpu, cuda or cuda:N, not {self.device!r}")
+        for name in ("precision", "vocoder_precision"):
+            if getattr(self, name) not in PRECISIONS:
+                raise ValueError(f"{name.upper()} must be fp32, bf16 or fp16, not {getattr(self, name)!r}")
 
     def validate_runtime_security(self):
         """Called at server start (not on import, so tests and scripts need no API_KEY)."""

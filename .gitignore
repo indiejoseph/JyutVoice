@@ -11,6 +11,8 @@ checkpoints
 onnx_models
 onnx_models_*
 checkpoints_*
+prompt_cache_winrex/
+docker/.env.winrex
 
 # model weights, wherever they are saved
 *.ckpt
@@ -21,6 +23,9 @@ checkpoints_*
 
 # API container settings (holds API_KEY)
 docker/.env
+
+# repo-root secrets (Cloudflare Access / AISS / Jupyter tokens)
+/.env
 
 # playground voices that must not enter the public repository (clips of corpus speakers)
 playground/voices.local/

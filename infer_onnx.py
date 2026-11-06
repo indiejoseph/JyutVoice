@@ -49,7 +49,9 @@ def main():
     parser.add_argument("--dp_temperature", type=float, default=0.3, help="flow duration sampler: noise scale for speech tokens")
     parser.add_argument("--dp_pause_temperature", type=float, default=1.0, help="flow duration sampler: noise scale for pause tokens (punctuation, sentence edges)")
     parser.add_argument("--prosody_temperature", type=float, default=0.5, help="ProsodyCFM noise scale")
+    parser.add_argument("--prosody_strength", type=float, default=0.75, help="How much ProsodyCFM detail to keep (1 = full, 0 = encoder mean)")
     parser.add_argument("--no_prosody", action="store_true", help="skip ProsodyCFM: the decoder gets the encoder's mean")
+    parser.add_argument("--no_trim_edges", action="store_true", help="keep the decoder's own pad frames at both ends (by default they are silenced: a voice-dependent noise floor, heard as a breath)")
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--use_gpu", action="store_true", help="Use GPU for ONNX inference if available")
     parser.add_argument("--threads", type=int, default=0, help="ONNX Runtime intra-op threads on the CPU (0: its default)")
@@ -84,7 +86,8 @@ def main():
     wav, info = synthesise_wave(
         acoustic, decoder, hift, spk_embed, c, tokens, device=device, seed=args.seed, n_timesteps=args.n_timesteps,
         rounding=args.rounding, length_scale=args.length_scale, dp_temperature=args.dp_temperature,
-        dp_pause_temperature=args.dp_pause_temperature, prosody_temperature=args.prosody_temperature, use_prosody=not args.no_prosody,
+        dp_pause_temperature=args.dp_pause_temperature, prosody_temperature=args.prosody_temperature, prosody_strength=args.prosody_strength, use_prosody=not args.no_prosody,
+        trim_edges=not args.no_trim_edges,
     )  # fmt: skip
     print(f"  {info['frames']} frames ({info['frames'] / 50:.2f} s) from {tokens['x'].shape[1]} tokens")
     t_acoustic, t_vocoder = info["t_acoustic"], info["t_vocoder"]

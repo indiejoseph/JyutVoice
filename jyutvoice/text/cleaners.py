@@ -129,7 +129,42 @@ def text_normalize(text: str, lang="yue", mixed=None) -> str:
     return text
 
 
-def clean_text(text: str, lang: str = "yue", phoneme=None, padding=True, return_word2ph: bool = False):
+def clean_text_with_jyutping(runs, lang: str, padding: bool, return_word2ph: bool):
+    """`clean_text` for a text that has Jyutping syllables in it (`jyutvoice.text.jyutping_input.split_runs`): the syllables are read as written, every other run goes through
+    `clean_text`, and the pieces are joined (marks and pads carry the Cantonese language id, the syllables being Cantonese). Whether a run is code-mixed is decided
+    per run, not for the whole sentence."""
+    from jyutvoice.text.jyutping_input import jyutping_g2p
+
+    norms, parts = [], []
+    for kind, value in runs:
+        if kind == "jyutping":
+            norms.append(" ".join(value))
+            phones, tones, word2ph, word_pos, syllable_pos, lang_ids = jyutping_g2p(value, padding=False)
+        elif value.strip():
+            norm, phones, tones, word_pos, syllable_pos, lang_ids, word2ph = clean_text(value, lang=lang, padding=False, return_word2ph=True)
+            norms.append(norm)
+        else:
+            continue
+        parts.append((phones, tones, word2ph, word_pos, syllable_pos, lang_ids))
+    phones, tones, word2ph, word_pos, syllable_pos, lang_ids = ([x for part in parts for x in part[i]] for i in range(6))
+    if padding:
+        phones, tones, word2ph = ["_"] + phones + ["_"], [0] + tones + [0], [1] + word2ph + [1]
+        word_pos, syllable_pos, lang_ids = [0] + word_pos + [0], [0] + syllable_pos + [0], [0] + lang_ids + [0]
+    norm_text = " ".join(norms)
+    if return_word2ph:
+        return norm_text, phones, tones, word_pos, syllable_pos, lang_ids, word2ph
+    return norm_text, phones, tones, word_pos, syllable_pos, lang_ids
+
+
+def clean_text(text: str, lang: str = "yue", phoneme=None, padding=True, return_word2ph: bool = False, jyutping: bool = False):
+    """`jyutping=True` (Cantonese only, no `phoneme`): whitespace-separated Jyutping syllables in the text (`nei5 hou2`) are read as written instead of as English words.
+    Off by default: the data builders and training must keep reading such tokens as before."""
+    if jyutping and phoneme is None and lang in ("yue", "multilingual"):
+        from jyutvoice.text.jyutping_input import apply_slang, split_runs
+
+        runs = split_runs(apply_slang(text))
+        if any(kind == "jyutping" for kind, _ in runs):
+            return clean_text_with_jyutping(runs, lang, padding, return_word2ph)
     mixed = is_code_mixed(text, lang)
     words = text.split()
     if mixed and lang != "en":
