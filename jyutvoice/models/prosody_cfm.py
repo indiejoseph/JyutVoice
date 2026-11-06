@@ -60,6 +60,8 @@ class ProsodyCFM(nn.Module):
         cfg_dropout: float = 0.15,
         residual: bool = False,
         use_mark: bool = False,
+        sem_dim: int = 0,
+        sem_dropout: float = 0.1,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -67,6 +69,8 @@ class ProsodyCFM(nn.Module):
         self.hidden_channels = hidden_channels
         self.sigma_min = sigma_min
         self.cfg_dropout = cfg_dropout
+        self.sem_dim = sem_dim  # > 0: per-frame semantic vectors (B, sem_dim, T_mel) from the semantic stream modulate the condition, FiLM style (`sem_y`)
+        self.sem_dropout = sem_dropout  # in training, the share of the batch whose semantic vectors are zeroed, so the model also works without them
 
         # Target decoder_h projection and condition projections
         self.target_proj = nn.Conv1d(in_channels, hidden_channels, 1)
@@ -101,6 +105,10 @@ class ProsodyCFM(nn.Module):
             self.spk_proj = nn.Linear(spk_embed_dim, hidden_channels)
         else:
             self.spk_proj = None
+
+        if sem_dim > 0:  # scale and shift of the condition; no bias and zero weights: a zero input, or a new model, is exactly the model without it
+            self.sem_film = nn.Conv1d(sem_dim, 2 * hidden_channels, 1, bias=False)
+            nn.init.zeros_(self.sem_film.weight)
 
         # Time step embedding
         self.time_emb = nn.Sequential(
@@ -167,6 +175,7 @@ class ProsodyCFM(nn.Module):
         g: torch.Tensor = None,
         mark_y: torch.Tensor = None,
         dist_y: torch.Tensor = None,
+        sem_y: torch.Tensor = None,
     ) -> torch.Tensor:
         """
         mu_y: (B, 80, T_mel)
@@ -175,6 +184,7 @@ class ProsodyCFM(nn.Module):
         dur: (B, 1, T_mel)
         y_mask: (B, 1, T_mel)
         g: (B, spk_dim)
+        sem_y: (B, sem_dim, T_mel) semantic vectors, or None for no semantic conditioning
         """
         B, _, T = mu_y.shape
 
@@ -199,6 +209,10 @@ class ProsodyCFM(nn.Module):
         if g is not None and self.spk_proj is not None:
             s = self.spk_proj(g).unsqueeze(-1)
             cond = cond + s
+
+        if self.sem_dim > 0 and sem_y is not None:
+            gamma, beta = self.sem_film(sem_y).chunk(2, dim=1)
+            cond = cond * (1.0 + gamma) + beta
 
         cond = cond * y_mask
         for block in self.blocks:
@@ -231,6 +245,7 @@ class ProsodyCFM(nn.Module):
         prior_weight: torch.Tensor = None,
         mark_y: torch.Tensor = None,
         dist_y: torch.Tensor = None,
+        sem_y: torch.Tensor = None,
     ) -> torch.Tensor:
         """
         Optimal-Transport Flow Matching Loss matching generated frames to true decoder_h.
@@ -242,7 +257,9 @@ class ProsodyCFM(nn.Module):
         device = decoder_h.device
 
         tau, dur = self.compute_fractional_pos(attn)
-        cond = self.extract_cond(mu_y, h_text_y, tau, dur, y_mask, g=g, mark_y=mark_y, dist_y=dist_y)
+        if sem_y is not None and self.training and self.sem_dropout > 0.0:
+            sem_y = sem_y * (torch.rand(B, 1, 1, device=device) >= self.sem_dropout).to(sem_y.dtype)
+        cond = self.extract_cond(mu_y, h_text_y, tau, dur, y_mask, g=g, mark_y=mark_y, dist_y=dist_y, sem_y=sem_y)
 
         # CFG dropout
         if self.cfg_dropout > 0.0 and self.training:
@@ -281,6 +298,7 @@ class ProsodyCFM(nn.Module):
         temperature: float = 0.5,
         mark_y: torch.Tensor = None,
         dist_y: torch.Tensor = None,
+        sem_y: torch.Tensor = None,
     ) -> torch.Tensor:
         """
         Reverse Euler flow integration to generate dynamic 50 Hz decoder_h.
@@ -292,7 +310,7 @@ class ProsodyCFM(nn.Module):
         device = mu_y.device
 
         tau, dur = self.compute_fractional_pos(attn)
-        cond = self.extract_cond(mu_y, h_text_y, tau, dur, y_mask, g=g, mark_y=mark_y, dist_y=dist_y)
+        cond = self.extract_cond(mu_y, h_text_y, tau, dur, y_mask, g=g, mark_y=mark_y, dist_y=dist_y, sem_y=sem_y)
 
         if cfg_scale > 0.0:
             cond_null = torch.zeros_like(cond)

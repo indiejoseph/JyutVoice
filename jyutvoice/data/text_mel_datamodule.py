@@ -247,6 +247,9 @@ class TextMelDataModule(LightningDataModule):
 
 
 class TextMelDataset(torch.utils.data.Dataset):
+    return_extras = False  # True (scripts/build_semantic_cache.py): every item also has `extras`, what the cache builder needs beyond the training tensors
+    audio_transform = None  # with return_extras: f(audio at the model rate, n_frames of decoder_h) -> what goes into extras["audio"] instead of the waveform (runs in the loader workers)
+
     def __init__(
         self,
         dataset,
@@ -397,6 +400,7 @@ class TextMelDataset(torch.utils.data.Dataset):
             "silence": silence,
             "pause_mask": pause_mask,
             "dur_weight": dur_weight,
+            "extras": {"audio": (self.audio_transform(audio, decoder_h.shape[0]) if self.audio_transform else audio) if has_audio else None, "word2ph": word2ph, "text": text, "lang": lang, "phone": phone, "id": row.get("id")} if self.return_extras else None,
         }
 
     def get_dur_weight(self, text, lang, word2ph, n_tokens):
@@ -636,6 +640,8 @@ class TextMelBatchCollate:
                 if item.get("dur_weight") is not None:
                     dur_weight[i, : item["dur_weight"].shape[0]] = item["dur_weight"]
             batch_dict["dur_weight"] = dur_weight
+        if any(item.get("extras") is not None for item in batch):
+            batch_dict["extras"] = [item.get("extras") for item in batch]
         weights = [item.get("prior_weight", 1.0) for item in batch]
         if any(w != 1.0 for w in weights):  # only when some row is down-weighted: leaves every other batch exactly as before
             batch_dict["prior_weight"] = torch.tensor(weights, dtype=torch.float32)
