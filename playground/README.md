@@ -61,6 +61,7 @@ The compose file joins the network `jyutvoice_default` that the API's project cr
 - **SSML:** type or paste SSML and press Generate; nothing else changes (`input_type: auto` detects it). The buttons under the text box fill in examples: "SSML: pauses" (a second, then half a second), "SSML: break in text" (a lone `<break>` between two sentences, no `<speak>` wrapper needed), "SSML: speed & volume"
   (`<prosody rate>` and `volume`) and "SSML: pronunciation" (`<phoneme>`, `<say-as>`, `<sub>`). Anything the API does not support comes back as an error naming the tag. What each element does: [../api/API.md](../api/API.md#ssml-pauses-speed-volume-pronunciation).
   The Jyutping card shows the readings of the speech only (a pause or a rate has none), so "Speak from this Jyutping box" speaks the words without them. The examples live in `index.html`; `tests/test_playground.py` checks that each is valid for the API's parser.
+- **Event tags:** "Event: laugh" and "Event: throat clear" fill in text with `<laugh>` / `<throat>`: the API puts a real recorded sound at the tag (plain text, not SSML; a tag the server has no sound for is a 400 that lists the sounds it has). Laugh is the reliable one, throat clear works about four times in ten. See [../api/API.md](../api/API.md#event-tags-laugh-throat).
 - **After a take:** time, audio length, real-time factor, seed (with "Keep seed"), download as WAV.
 
 ## Files

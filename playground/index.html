@@ -296,6 +296,10 @@ const examples = [
   電話號碼係 <say-as interpret-as="digits">91234567</say-as>。
   我住喺 <sub alias="香港">HK</sub>。
 </speak>` },
+  // Event tags (plain text, not SSML): a tag puts a real recorded sound at that place. The server has laugh and throat; another tag is a 400 that lists what it has.
+  // tests/test_playground.py checks that each one is plain text the API reads as speech plus events.
+  { label: "Event: laugh", t: `我今日去咗街市，<laugh> 買咗好多嘢。你估我買咗乜？<laugh> 買咗成袋芒果！` },
+  { label: "Event: throat clear", t: `各位同事，<throat> 我而家宣佈一件事。` },
 ];
 for (const ex of examples) {
   const b = document.createElement("button");

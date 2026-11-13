@@ -19,6 +19,7 @@ import pytest
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+from jyutvoice.text.events import Event, has_events, split_events  # noqa: E402
 from jyutvoice.text.ssml import Pause, Speech, is_ssml, parse_ssml  # noqa: E402
 
 PLAYGROUND = os.path.join(ROOT, "playground")
@@ -749,3 +750,33 @@ def test_the_ssml_examples_together_show_pauses_speed_volume_and_pronunciation()
     markup = "".join(m for _, m in ssml_examples())
     for tag in ("phoneme", "say-as", "sub"):
         assert f"<{tag} " in markup, tag
+
+
+# ---- event tags (<laugh> <throat>) --------------------------------------------------------------------------------------------------------------------------------
+# The API puts a real recorded sound at the tag (api/API.md, "Event tags"); the proxy must pass the text as typed and the page's examples must be text the API reads that way.
+
+
+def event_examples():
+    """(label, text) of the example buttons of the page that use event tags."""
+    page = open(os.path.join(PLAYGROUND, "index.html"), encoding="utf-8").read()
+    return re.findall(r'\{ label: "(Event[^"]*)", t: `([^`]*)` \}', page)
+
+
+def test_event_tags_reach_the_api_as_typed(pg, stub):
+    text = "你好，<laugh> 我係阿明。"
+    status, _, _ = pg.post({"text": text, "voice_id": "yue-low-1", "seed": 1})
+    assert status == 200 and len(stub.requests) == 1
+    assert stub.requests[0]["json"]["input"] == text
+
+
+def test_the_page_has_event_example_buttons_for_laugh_and_throat():
+    found = event_examples()
+    assert {tag for _, text in found for tag in re.findall(r"<(\w+)>", text)} == {"laugh", "throat"}
+
+
+def test_every_event_example_is_plain_text_with_speech_around_every_tag():
+    for label, text in event_examples():
+        assert has_events(text) and not is_ssml(text), label  # the API takes the tag route, not the SSML one
+        runs = split_events(text)
+        assert any(isinstance(r, str) and r.strip() for r in runs), label  # a tag needs speech next to it
+        assert all(isinstance(r, (str, Event)) for r in runs)
