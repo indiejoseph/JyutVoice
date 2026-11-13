@@ -674,6 +674,7 @@ def front_end_spy(monkeypatch, **cfg):
     svc.acoustic = SimpleNamespace(add_blank=True, max_tokens=100)
     settings = {"flow_steps": 10, "length_scale": 1.0, "dp_temperature": 0.3, "dp_pause_temperature": 1.0, "prosody_temperature": 0.5, "use_prosody": True, "seed": 0}
     plan = lambda text, input_type="auto": svc._plan_text(text, torch.zeros(1, 192), torch.zeros(1, 80), settings, True, input_type)  # noqa: E731
+    plan.svc = svc  # for tests that set more of the service (the event library)
     return plan, seen
 
 
@@ -912,3 +913,29 @@ def test_to_jyutping_reads_the_speech_of_ssml_and_leaves_pauses_and_rates_out(mo
 def test_ssml_input_type_reaches_the_service(client):
     assert client.post("/v1/audio/speech", json={**BODY, "input": PAUSES, "input_type": "ssml"}, headers=AUTH).status_code == 200
     assert client.fake.requests[-1].input_type == "ssml" and client.fake.requests[-1].input == PAUSES
+
+
+# ---- event tags (<laugh> <throat>): the text is cut at the tag, the sound is put into the chunk's features --------------------------------------------------------------------
+
+
+def test_event_tags_become_events_of_the_neighbouring_chunk(monkeypatch):
+    plan, seen = front_end_spy(monkeypatch)
+    plan.svc.events = SimpleNamespace(tags=["laugh", "throat"])
+    p = plan("你好，<laugh> 我係阿明。<throat>")
+    assert [(c.text.strip(), c.events_before, c.events_after) for c in p.chunks] == [("你好，", [], ["laugh"]), ("我係阿明。", [], ["throat"])]
+    assert seen["prepare"] == [True, True] and all("<" not in c.text for c in p.chunks)  # the tag never reaches the text front end
+    p = plan("<laugh> 你好 <laugh><throat>")  # a tag before any speech goes ahead of the first chunk; several tags keep their order
+    assert [(c.text.strip(), c.events_before, c.events_after) for c in p.chunks] == [("你好", ["laugh"], ["laugh", "throat"])]
+    assert [(c.events_before, c.events_after) for c in plan("你好。我係阿明。").chunks] == [([], [])]  # no tag: nothing changes
+
+
+def test_event_tags_without_a_library_or_a_sound_or_speech_are_refused(monkeypatch):
+    plan, _ = front_end_spy(monkeypatch)
+    with pytest.raises(ValueError, match="<laugh> is not available.*none"):
+        plan("你好 <laugh>")  # this server has no event sounds
+    plan.svc.events = SimpleNamespace(tags=["laugh"])
+    with pytest.raises(ValueError, match="<cough> is not available.*<laugh>"):
+        plan("你好 <cough>")
+    with pytest.raises(ValueError, match="needs speech"):
+        plan("<laugh>")
+    assert [c.text.strip() for c in plan("a < b").chunks] == ["a < b"]  # only the five tags are special

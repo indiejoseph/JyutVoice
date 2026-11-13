@@ -30,6 +30,7 @@ are never trained. The voice comes from the x-vector of a reference clip. Everyt
 | [checkpoints.md](checkpoints.md) | you need the last known-good weights (checksums, recipes) or want to switch back after an experiment |
 | [evaluation.md](evaluation.md) | you need to judge a change: which metrics exist, what each can and cannot tell |
 | [semantic-prosody.md](semantic-prosody.md) | you work on making prosody follow the meaning of the text (branch `semantic-prosody`): LLM word labels, measured per-word energy / pitch / stretch / pause, the semantic stream, control channels |
+| [control-tags.md](control-tags.md) | you work on event tokens (laugh, breath, cough, throat clear, cry): what was measured, data sources per tag, the row recipe, the pilot |
 | [decisions-and-known-issues.md](decisions-and-known-issues.md) | **before proposing anything**: decisions already taken, negative results, known problems, gotchas |
 
 ## Status (state on 2026-10-21; `git log` is the authority for code)

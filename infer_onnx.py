@@ -14,11 +14,17 @@ Usage:
 """
 
 import argparse
+import os
 
 import torch  # before onnxruntime (imported inside load_session): the other order picks up the system libstdc++, which scipy then rejects
 import torchaudio
 from hyperpyyaml import load_hyperpyyaml
 
+import numpy as np
+
+from jyutvoice.text.events import Event, split_events
+from jyutvoice.text.symbols import symbol_to_id
+from jyutvoice.utils.event_library import EventLibrary
 from jyutvoice.utils.onnx_infer import (
     extract_spk_embedding,
     load_flow_decoder,
@@ -52,6 +58,7 @@ def main():
     parser.add_argument("--prosody_strength", type=float, default=0.75, help="How much ProsodyCFM detail to keep (1 = full, 0 = encoder mean)")
     parser.add_argument("--no_prosody", action="store_true", help="skip ProsodyCFM: the decoder gets the encoder's mean")
     parser.add_argument("--no_trim_edges", action="store_true", help="keep the decoder's own pad frames at both ends (by default they are silenced: a voice-dependent noise floor, heard as a breath)")
+    parser.add_argument("--events_dir", default=None, help="Real event sounds for the text tags <laugh> <throat> (default: <onnx_dir>/events when it exists); see docs/control-tags.md")
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--use_gpu", action="store_true", help="Use GPU for ONNX inference if available")
     parser.add_argument("--threads", type=int, default=0, help="ONNX Runtime intra-op threads on the CPU (0: its default)")
@@ -79,20 +86,39 @@ def main():
     with torch.no_grad():
         c = spk_embed_affine_layer(spk_embed.to(device))  # the flow decoder's speaker conditioning
 
-    text = prepare_text(args.text, args.lang, args.segmentation, not args.no_text_normalize)
-    print(f"Text: {args.text!r} -> {text!r}")
-    tokens = text_tokens(text, lang=args.lang, phone=args.phone, add_blank=m["add_blank"])
-
-    wav, info = synthesise_wave(
-        acoustic, decoder, hift, spk_embed, c, tokens, device=device, seed=args.seed, n_timesteps=args.n_timesteps,
-        rounding=args.rounding, length_scale=args.length_scale, dp_temperature=args.dp_temperature,
-        dp_pause_temperature=args.dp_pause_temperature, prosody_temperature=args.prosody_temperature, prosody_strength=args.prosody_strength, use_prosody=not args.no_prosody,
-        trim_edges=not args.no_trim_edges,
+    kwargs = dict(
+        device=device, n_timesteps=args.n_timesteps, rounding=args.rounding, length_scale=args.length_scale, dp_temperature=args.dp_temperature,
+        dp_pause_temperature=args.dp_pause_temperature, prosody_temperature=args.prosody_temperature, prosody_strength=args.prosody_strength,
+        use_prosody=not args.no_prosody, trim_edges=not args.no_trim_edges,
     )  # fmt: skip
-    print(f"  {info['frames']} frames ({info['frames'] / 50:.2f} s) from {tokens['x'].shape[1]} tokens")
+    # event tags (<laugh> ...) cut the text into runs; a tag next to a run becomes a real sound put into that run's features
+    runs = split_events(args.text) if args.phone is None else [args.text]
+    library = EventLibrary.maybe_load(args.events_dir or os.path.join(args.onnx_dir, "events"))
+    pieces, info, pending, wavs = [], {"frames": 0, "t_acoustic": 0.0, "t_vocoder": 0.0}, [], []
+    for run in runs:
+        if isinstance(run, Event):
+            if library is None or run.tag not in library.tags:
+                raise SystemExit(f"<{run.tag}> is not available: event sounds {library.tags if library else 'none'}")
+            (pieces[-1]["after"] if pieces else pending).append(run.tag)
+        else:
+            pieces.append({"text": run, "before": pending, "after": []})
+            pending = []
+    if not pieces:
+        raise SystemExit("nothing to read (an event tag needs speech next to it)")
+    for i, piece in enumerate(pieces):
+        text = prepare_text(piece["text"], args.lang, args.segmentation, not args.no_text_normalize)
+        print(f"Text: {piece['text']!r} -> {text!r}")
+        tokens = text_tokens(text, lang=args.lang, phone=args.phone, add_blank=m["add_blank"])
+        rng = np.random.default_rng(args.seed + 7919 * (i + 1))
+        events = [(w, library.pick(t, rng), symbol_to_id["<%s>" % t]) for w, tags in (("before", piece["before"]), ("after", piece["after"])) for t in tags]
+        wav, one = synthesise_wave(acoustic, decoder, hift, spk_embed, c, tokens, seed=args.seed + i, events=events or None, **kwargs)
+        wavs.append(wav.cpu())
+        info["frames"] += one["frames"]; info["t_acoustic"] += one["t_acoustic"]; info["t_vocoder"] += one["t_vocoder"]
+        print(f"  {one['frames']} frames ({one['frames'] / 50:.2f} s) from {tokens['x'].shape[1]} tokens" + (f", {len(events)} event sound(s)" if events else ""))
+    wav = torch.cat(wavs, dim=1)
     t_acoustic, t_vocoder = info["t_acoustic"], info["t_vocoder"]
 
-    torchaudio.save(args.output, wav.cpu(), 24000)
+    torchaudio.save(args.output, wav, 24000)
     dur = wav.shape[1] / 24000
     print(f"Saved {args.output}: {dur:.2f} s of audio")
     print(f"Synthesis time: ONNX acoustic model {t_acoustic:.2f} s + flow decoder and vocoder (PyTorch) {t_vocoder:.2f} s (RTF {(t_acoustic + t_vocoder) / dur:.2f})")

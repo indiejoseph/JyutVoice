@@ -213,6 +213,15 @@ Rules:
 - `POST /v1/text/jyutping` takes SSML too and gives the readings of its speech (pauses, rates and volumes have no reading).
 - SoulX-Podcast's `<phoneme>` also takes `cmu` and `pinyin`; this model has no phones for them, so only `jyutping` is read.
 
+### Event tags: `<laugh>`, `<throat>`
+
+A tag in plain text puts a short real sound at that place: `我今日去咗街市，<laugh> 買咗好多嘢。<throat>`. The sound is a real recording (from the model directory's `events/` library,
+written by `scripts/build_event_library.py`), not something the model makes up: the text is cut at the tag, the speech around it is made as usual, and one event of that kind, chosen at
+random by the request's `seed`, is put into the features of the chunk before the tag (a tag at the very start goes ahead of the first chunk). Tags are not read as text, never reach the
+text front end, and do not work inside SSML. The five names the text encoder knows (`laugh`, `breath`, `cough`, `throat`, `cry`) are recognised; a tag whose sound the server does not have
+is a 400 that lists the sounds it has (a server without an `events/` directory has none). A text of tags alone is refused: a tag needs speech next to it. Which sounds exist and why
+only those: `docs/control-tags.md`, section 6.2.
+
 ### Long text
 
 Text is cut at sentence ends (`。！？!?；;…`, line breaks, a full stop before a space), and sentences are packed into chunks of at most 100 characters (`MAX_CHUNK_CHARS`). Every chunk is one synthesis and one streamed piece; a chunk is cut again at word breaks if it exceeds the text encoder's token limit. A stretch of text with no word break that is still too long gives a `400` that tells you to add punctuation or spaces. Chunk *i* uses `seed + i`.

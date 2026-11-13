@@ -106,6 +106,7 @@ class BaseLightningClass(LightningModule, ABC):
             silence=batch.get("silence"),
             pause_mask=batch.get("pause_mask"),
             dur_weight=batch.get("dur_weight"),
+            event_span=batch.get("event_span"),
         )
         return {
             "dur_loss": dur_loss,

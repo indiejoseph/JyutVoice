@@ -23,6 +23,7 @@ def _env_csv(name: str) -> tuple:
 class APIConfig:
     # Model files: the graphs and manifest.json written by scripts/export_onnx.py, and the pretrained flow decoder, HiFT vocoder and CAMPPlus
     onnx_dir: str = os.getenv("ONNX_DIR", "onnx_models")
+    events_dir: str = os.getenv("EVENTS_DIR", "")  # real event sounds for the text tags <laugh> <throat> (jyutvoice/utils/event_library.py); empty: <onnx_dir>/events if it exists
     pretrained_dir: str = os.getenv("PRETRAINED_DIR", "pretrained_models")
     decoder_config: str = os.getenv("DECODER_CONFIG", "configs/onnx_infer.yaml")
 

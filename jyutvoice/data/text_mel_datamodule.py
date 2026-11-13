@@ -382,6 +382,10 @@ class TextMelDataset(torch.utils.data.Dataset):
             pause_mask = self.get_pause_mask(phone_ids)
         prior_weight = self.teacher_prior_weight if row.get("source") == "teacher" else 1.0
         dur_weight = self.get_dur_weight(text, lang, word2ph, phone_ids.shape[-1]) if getattr(self, "char_counts", None) is not None else None
+        event_span = None  # (2,) frames [start, end) of an event sound put into the row for its event tag (docs/control-tags.md); absent or -1 for ordinary rows
+        if row.get("event_span") is not None and int(row["event_span"][0]) >= 0:
+            event_span = torch.as_tensor(np.asarray(row["event_span"]), dtype=torch.long)
+            assert int(event_span[1]) <= decoder_h.shape[0], (row.get("id"), event_span, decoder_h.shape)
 
         return {
             "x": phone_ids,
@@ -400,6 +404,7 @@ class TextMelDataset(torch.utils.data.Dataset):
             "silence": silence,
             "pause_mask": pause_mask,
             "dur_weight": dur_weight,
+            "event_span": event_span,
             "extras": {"audio": (self.audio_transform(audio, decoder_h.shape[0]) if self.audio_transform else audio) if has_audio else None, "word2ph": word2ph, "text": text, "lang": lang, "phone": phone, "id": row.get("id")} if self.return_extras else None,
         }
 
@@ -640,6 +645,12 @@ class TextMelBatchCollate:
                 if item.get("dur_weight") is not None:
                     dur_weight[i, : item["dur_weight"].shape[0]] = item["dur_weight"]
             batch_dict["dur_weight"] = dur_weight
+        if any(item.get("event_span") is not None for item in batch):
+            event_span = torch.full((B, 2), -1, dtype=torch.long)
+            for i, item in enumerate(batch):
+                if item.get("event_span") is not None:
+                    event_span[i] = item["event_span"]
+            batch_dict["event_span"] = event_span
         if any(item.get("extras") is not None for item in batch):
             batch_dict["extras"] = [item.get("extras") for item in batch]
         weights = [item.get("prior_weight", 1.0) for item in batch]

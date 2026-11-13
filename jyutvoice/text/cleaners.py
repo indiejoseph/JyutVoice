@@ -6,7 +6,7 @@ from jyutvoice.text.english.g2p import g2p as english_g2p
 from jyutvoice.text.english.normalization import normalize as english_normalize
 from jyutvoice.text.multilingual import g2p as multilingual_g2p
 from jyutvoice.text.script_split import drop_chinese_context_numbers, has_latin, split_latin
-from jyutvoice.text.symbols import punctuations
+from jyutvoice.text.symbols import EVENT_TAGS, punctuations
 
 rep_map = {
     "：": ",",
@@ -156,9 +156,39 @@ def clean_text_with_jyutping(runs, lang: str, padding: bool, return_word2ph: boo
     return norm_text, phones, tones, word_pos, syllable_pos, lang_ids
 
 
+EVENT_RE = re.compile(r"(<(?:%s)>)" % "|".join(EVENT_TAGS))
+
+
+def clean_text_with_events(text: str, lang: str, padding: bool, return_word2ph: bool, jyutping: bool = False):
+    """`clean_text` for a text with event tags (`<cough>`, see docs/control-tags.md): every tag is one token (phone = the tag, tone 0, word position 1 like a mark, syllable position 0,
+    language 0, one `word2ph` entry); the text between tags goes through `clean_text` as before and the pieces are joined, with the pads of `padding` at the two ends. A text without a tag
+    never comes here."""
+    norms, parts = [], []
+    for run in EVENT_RE.split(text):
+        if EVENT_RE.fullmatch(run):
+            norms.append(run)
+            parts.append(([run], [0], [1], [1], [0], [0]))
+        elif run.strip():
+            norm, phones, tones, word_pos, syllable_pos, lang_ids, word2ph = clean_text(run, lang=lang, padding=False, return_word2ph=True, jyutping=jyutping)
+            norms.append(norm)
+            parts.append((phones, tones, word2ph, word_pos, syllable_pos, lang_ids))
+    phones, tones, word2ph, word_pos, syllable_pos, lang_ids = ([x for part in parts for x in part[i]] for i in range(6))
+    if padding:
+        phones, tones, word2ph = ["_"] + phones + ["_"], [0] + tones + [0], [1] + word2ph + [1]
+        word_pos, syllable_pos, lang_ids = [0] + word_pos + [0], [0] + syllable_pos + [0], [0] + lang_ids + [0]
+    norm_text = " ".join(norms)
+    if return_word2ph:
+        return norm_text, phones, tones, word_pos, syllable_pos, lang_ids, word2ph
+    return norm_text, phones, tones, word_pos, syllable_pos, lang_ids
+
+
 def clean_text(text: str, lang: str = "yue", phoneme=None, padding=True, return_word2ph: bool = False, jyutping: bool = False):
     """`jyutping=True` (Cantonese only, no `phoneme`): whitespace-separated Jyutping syllables in the text (`nei5 hou2`) are read as written instead of as English words.
     Off by default: the data builders and training must keep reading such tokens as before."""
+    if "<" in text and EVENT_RE.search(text):
+        if phoneme is not None:
+            raise ValueError("event tags cannot be combined with a phoneme override")
+        return clean_text_with_events(text, lang, padding, return_word2ph, jyutping)
     if jyutping and phoneme is None and lang in ("yue", "multilingual"):
         from jyutvoice.text.jyutping_input import apply_slang, split_runs
 

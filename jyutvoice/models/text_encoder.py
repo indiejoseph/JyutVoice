@@ -450,10 +450,12 @@ class TextEncoder(nn.Module):
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         # A checkpoint from before English stress had tone ids of its own (7 rows: pad + 6 Cantonese tones) loads into the larger table: its rows are
         # kept, the new ones keep their initialisation.
-        key = prefix + "tone_emb.weight"
-        w = state_dict.get(key)
-        if w is not None and w.shape[0] < self.tone_emb.num_embeddings and w.shape[1:] == self.tone_emb.weight.shape[1:]:
-            state_dict[key] = torch.cat([w, self.tone_emb.weight.detach()[w.shape[0] :].to(w.dtype)])
+        # The same for the symbol table when event tokens were appended (97 -> 102 rows, docs/control-tags.md).
+        for name, table in (("tone_emb", self.tone_emb), ("emb", self.emb)):
+            key = prefix + name + ".weight"
+            w = state_dict.get(key)
+            if w is not None and w.shape[0] < table.num_embeddings and w.shape[1:] == table.weight.shape[1:]:
+                state_dict[key] = torch.cat([w, table.weight.detach()[w.shape[0] :].to(w.dtype)])
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(self, x, x_lengths, lang, tone, word_pos, syllable_pos, g, bert=None):

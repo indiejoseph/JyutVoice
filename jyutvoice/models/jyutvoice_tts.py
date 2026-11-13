@@ -357,6 +357,7 @@ class JyutVoiceTTS(BaseLightningClass):
         silence=None,
         pause_mask=None,
         dur_weight=None,
+        event_span=None,
     ):
         """
         Computes 3 losses:
@@ -381,11 +382,15 @@ class JyutVoiceTTS(BaseLightningClass):
                 give silent frames to pause tokens (punctuation, edge pads) and not to the neighbouring phones
             pause_mask: Optional (B, T_text) True on the tokens that may hold a pause
             dur_weight: Optional (B, T_text) weight of each token in the duration loss (0 = not a target); used by the flow-matching duration predictor
+            event_span: Optional (B, 2) int frames [start, end) where an event token's sound was inserted into the row (docs/control-tags.md), -1 for rows without one. MAS then gives
+                exactly those frames to the row's event token and none of them to any other token (monotonic_align.fix_event_rows) (the alignment is known by construction; left free, an untrained event token tends to
+                get one frame and its sound goes to the neighbouring phones)
             durations: Optional ground truth durations for teacher forcing
         """
         # xvec projection
         spk_embed = F.normalize(spk_embed, dim=1)
 
+        tokens = x  # the symbol ids (`x` below becomes the encoder's output)
         # Get encoder_outputs `mu_x` and log-scaled token durations `logw`
         # compute style conditioning
         x, mu_x, x_mask = self.encoder(
@@ -416,6 +421,8 @@ class JyutVoiceTTS(BaseLightningClass):
                 log_prior = log_prior + self.pause_bonus * pause_mask.float().unsqueeze(2) * (sil - 0.5 * (1.0 - sil))
 
             attn = monotonic_align.maximum_path(log_prior, attn_mask.squeeze(1).float())
+            if event_span is not None:
+                attn = monotonic_align.fix_event_rows(attn, log_prior, attn_mask.squeeze(1).float(), tokens, event_span)
             attn = attn.detach()  # b, T_text, T_mel
 
         # Compute duration loss

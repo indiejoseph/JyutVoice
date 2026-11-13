@@ -2,7 +2,7 @@
 model's output to a waveform (flow decoder + HiFT vocoder, PyTorch). The acoustic model itself is `jyutvoice.utils.onnx_synth.OnnxAcousticModel`."""
 import contextlib
 import time
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -92,9 +92,36 @@ def _sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
+def insert_events(mu_y: np.ndarray, counts: np.ndarray, x: np.ndarray, events: Sequence[Tuple[str, np.ndarray, int]]):
+    """Put event sounds into the acoustic model's output (docs/control-tags.md). `mu_y` (1, 80, T_mel) the features the flow decoder gets, `counts` (T_text,) frames of every token, `x` (T_text,)
+    token ids (0 = pad or blank), `events` = (where, frames (T_e, 80), token id): "before" puts the frames ahead of the first phone (after the leading pads), "after" behind the last token
+    and the blank that follows it (before the end pad); several events at one place keep their order. Returns (mu_y, counts, x) with one more token per event (the event's own id, so
+    that `trim_pad_edges` sees a sound there and keeps it)."""
+    counts = np.asarray(counts).reshape(-1).astype(np.int64)
+    x = np.asarray(x).reshape(-1)
+    if counts.shape[0] != x.shape[0] or int(counts.sum()) != mu_y.shape[-1]:
+        raise ValueError(f"counts {counts.shape} / x {x.shape} do not describe mu_y {mu_y.shape}")
+    phones = np.nonzero(x != 0)[0]
+    first, last = (int(phones[0]), int(phones[-1])) if phones.size else (len(x), len(x))
+    at = {"before": first, "after": min(last + 2, len(x)) if phones.size else len(x)}
+    plan = {}
+    for where, frames, token_id in events:
+        plan.setdefault(at[where], []).append((np.ascontiguousarray(frames, dtype=np.float32).T[None], int(token_id), int(frames.shape[0])))
+    bounds = np.concatenate([[0], np.cumsum(counts)])
+    mu_parts, new_counts, new_x, prev = [], [], [], 0
+    for pos in sorted(plan):
+        mu_parts.append(mu_y[..., bounds[prev] : bounds[pos]]); new_counts.extend(counts[prev:pos]); new_x.extend(x[prev:pos])
+        for block, token_id, n in plan[pos]:
+            mu_parts.append(block.astype(mu_y.dtype)); new_counts.append(n); new_x.append(token_id)
+        prev = pos
+    mu_parts.append(mu_y[..., bounds[prev] :]); new_counts.extend(counts[prev:]); new_x.extend(x[prev:])
+    return np.concatenate(mu_parts, axis=-1), np.asarray(new_counts, dtype=np.int64), np.asarray(new_x, dtype=x.dtype)
+
+
 def synthesise_wave(
     acoustic, decoder, hift, spk_embed: torch.Tensor, c: torch.Tensor, tokens: Dict[str, np.ndarray], *, device, seed: int, n_timesteps: int = 10,
-    decoder_dtype: Optional[torch.dtype] = None, vocoder_dtype: Optional[torch.dtype] = None, trim_edges: bool = True, **acoustic_kwargs
+    decoder_dtype: Optional[torch.dtype] = None, vocoder_dtype: Optional[torch.dtype] = None, trim_edges: bool = True,
+    events: Optional[Sequence[Tuple[str, np.ndarray, int]]] = None, **acoustic_kwargs
 ) -> Tuple[torch.Tensor, dict]:
     """One utterance: tokens (`onnx_synth.text_tokens`) -> waveform (1, T) at 24 kHz, float32, on `device`.
 
@@ -104,13 +131,17 @@ def synthesise_wave(
     same device (with the same number of threads: sums are not associative; a GPU draws the vocoder's noise from its own generator, so its waveform differs from the CPU's
     for the same seed, its mel does not); `acoustic_kwargs` go to `OnnxAcousticModel.__call__` (length_scale, dp_temperature, ...).
     `decoder_dtype` / `vocoder_dtype` (torch.bfloat16, torch.float16 or None for float32) run the flow decoder / the vocoder under autocast: a gain on a GPU only.
+    `events` = [(where, frames, token id)] real event sounds put into the features (`insert_events`).
     `trim_edges` silences the pad frames before the first and after the last sound, which the decoder renders as a voice-dependent noise floor (heard as a breath at the end of the
     chunk): see jyutvoice.utils.edge_trim. Returns the waveform and {"frames", "trimmed_frames", "t_acoustic", "t_decoder", "t_vocoder"} (frames of the mel; the frames silenced at the
     start and at the end; seconds spent in the acoustic model, in the flow decoder, and in the flow decoder plus vocoder together)."""
     t0 = time.time()
     res = acoustic(tokens["x"], tokens["lang"], tokens["tone"], tokens["word_pos"], tokens["syllable_pos"], spk_embed.numpy(), seed=seed, **acoustic_kwargs)
     t_acoustic = time.time() - t0
-    mu_y = torch.from_numpy(res.mu_y).to(device)
+    mu_np, counts, x_ids = res.mu_y, res.counts, tokens["x"][0]
+    if events:  # real event sounds (laugh, throat clear ...) go in after the acoustic model: see insert_events
+        mu_np, counts, x_ids = insert_events(mu_np, counts, x_ids, events)
+    mu_y = torch.from_numpy(mu_np).to(device)
     t0 = time.time()
     torch.manual_seed(seed)
     with torch.no_grad():
@@ -123,5 +154,5 @@ def synthesise_wave(
         with _autocast(device, vocoder_dtype):
             wav, _ = hift.inference(mel)
         _sync(device)
-    wav, trimmed = trim_pad_edges(wav.float(), res.counts, tokens["x"][0], punctuation_ids()) if trim_edges else (wav.float(), (0, 0))
+    wav, trimmed = trim_pad_edges(wav.float(), counts, x_ids, punctuation_ids()) if trim_edges else (wav.float(), (0, 0))
     return wav, {"frames": int(mu_y.shape[-1]), "trimmed_frames": trimmed, "t_acoustic": t_acoustic, "t_decoder": t_decoder, "t_vocoder": time.time() - t0}

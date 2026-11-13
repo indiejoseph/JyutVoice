@@ -58,7 +58,7 @@ def main():
             b = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in b.items()}
             with torch.no_grad():
                 _, _, attn = tts(x=b["x"], x_lengths=b["x_lengths"], y=b["y"], y_lengths=b["y_lengths"], lang=b["lang"], tone=b["tone"], word_pos=b["word_pos"],
-                                 syllable_pos=b["syllable_pos"], spk_embed=b["spk_embed"], decoder_h=b["decoder_h"], silence=b.get("silence"), pause_mask=b.get("pause_mask"))  # fmt: skip
+                                 syllable_pos=b["syllable_pos"], spk_embed=b["spk_embed"], decoder_h=b["decoder_h"], silence=b.get("silence"), pause_mask=b.get("pause_mask"), event_span=b.get("event_span"))  # fmt: skip
                 spk = F.normalize(b["spk_embed"], dim=1)
                 x_enc, mu_x, _ = tts.encoder(b["x"], b["x_lengths"], b["lang"], b["tone"], b["word_pos"], b["syllable_pos"], spk)
             attn = attn.squeeze(1) if attn.dim() == 4 else attn

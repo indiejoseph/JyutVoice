@@ -17,7 +17,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Iterator, List, Optional, Tuple, Union
 from urllib.parse import unquote, urlparse
 
@@ -29,9 +29,12 @@ from api.audio import CEILING, SAMPLE_RATE, apply_level, decode_audio, level_gai
 from api.config import APIConfig, config
 from api.models import JyutpingRequest, SpeechRequest
 from api.text_split import split_text
+from jyutvoice.text.events import EVENT_RE, Event, has_events, split_events
 from jyutvoice.text.jyutping_input import first_foreign_token, only_jyutping, split_runs
 from jyutvoice.text.jyutping_output import jyutping_string, text_readings
 from jyutvoice.text.ssml import MAX_RATE, MIN_RATE, Pause, Speech, is_ssml, parse_ssml, plain_text
+from jyutvoice.text.symbols import symbol_to_id
+from jyutvoice.utils.event_library import EventLibrary
 from jyutvoice.utils.onnx_infer import extract_spk_embedding, load_flow_decoder, prepare_text, synthesise_wave, to_16k_mono
 from jyutvoice.utils.onnx_synth import OnnxAcousticModel, load_session, text_tokens
 
@@ -67,6 +70,8 @@ class Chunk:
     length_scale: Optional[float] = None  # from SSML <prosody rate>; None: the plan's
     volume_db: float = 0.0  # from SSML <prosody volume>: a gain applied after the levelling
     pause_ms: int = 0  # silence after this chunk's speech (SSML <break>)
+    events_before: List[str] = field(default_factory=list)  # event tags (<laugh> ...) put ahead of the chunk's first sound
+    events_after: List[str] = field(default_factory=list)  # event tags put behind the chunk's last sound (where the tag stood in the text)
 
 
 @dataclass
@@ -101,6 +106,8 @@ def _split_prepared(text: str, tokens_of, max_tokens: int) -> List[Tuple[str, Di
 
 
 class TTSService:
+    events: Optional[EventLibrary] = None  # real event sounds for <laugh> <throat> ...; set by _load when the model directory has them
+
     def __init__(self, cfg: APIConfig = config):
         self.cfg = cfg
         if cfg.device.startswith("cuda") and not torch.cuda.is_available():
@@ -122,6 +129,8 @@ class TTSService:
         with open(cfg.decoder_config, "r") as f:
             configs = load_hyperpyyaml(f)
         self.acoustic = OnnxAcousticModel(cfg.onnx_dir, threads=cfg.onnx_threads)
+        self.events = EventLibrary.maybe_load(cfg.events_dir or os.path.join(cfg.onnx_dir, "events"))
+        logger.info("event library: %s", ", ".join(f"{t} x{len(self.events.events[t])}" for t in self.events.tags) if self.events else "none (event tags are rejected)")
         m = self.acoustic.manifest
         logger.info(
             "acoustic model: %s duration model, ProsodyCFM %s, max %d tokens, exported from %s",
@@ -309,13 +318,25 @@ class TTSService:
             if foreign is not None:
                 raise ValueError(f"input_type is jyutping but {foreign!r} is not a Jyutping syllable (a lower-case syllable with its tone digit 1-6, such as nei5)")
         ssml = input_type == "ssml" or (input_type == "auto" and is_ssml(text))
-        items = self._parse_ssml(text) if ssml else [Speech(text)]
+        if ssml:
+            items = self._parse_ssml(text)
+        elif has_events(text):  # <laugh> <throat> ...: the text is cut at every tag; the tag is put back as a real sound between the runs
+            items = [Speech(run) if isinstance(run, str) else run for run in split_events(text)]
+        else:
+            items = [Speech(text)]
         add_blank = self.acoustic.add_blank
         tokens_of = lambda t: text_tokens(t, lang="yue", add_blank=add_blank, jyutping=jyutping)  # noqa: E731
         chunks: List[Chunk] = []
         lead_ms = 0
+        lead_events: List[str] = []  # event tags before any speech: they go ahead of the first chunk
         with _FRONTEND_LOCK:
             for item in items:
+                if isinstance(item, Event):
+                    if self.events is None or item.tag not in self.events.tags:
+                        have = ", ".join(f"<{t}>" for t in self.events.tags) if self.events else "none"
+                        raise ValueError(f"<{item.tag}> is not available: this server's event sounds are {have}")
+                    (chunks[-1].events_after if chunks else lead_events).append(item.tag)
+                    continue
                 if isinstance(item, Pause):
                     if chunks:
                         chunks[-1].pause_ms += item.ms
@@ -333,9 +354,10 @@ class TTSService:
                     if not any(ch.isalnum() for ch in prepared):  # nothing but marks (or nothing): it would be a pause, not speech
                         continue
                     for part, tokens in _split_prepared(prepared, tokens_of, self.acoustic.max_tokens):
-                        chunks.append(Chunk(part, tokens, length_scale, item.volume_db))
+                        chunks.append(Chunk(part, tokens, length_scale, item.volume_db, events_before=lead_events))
+                        lead_events = []
         if not chunks:
-            raise ValueError("input has nothing to read")
+            raise ValueError("input has nothing to read" + (" (an event tag needs speech next to it)" if lead_events else ""))
         return SpeechPlan(chunks=chunks, spk_embed=spk_embed, c=c, lead_ms=lead_ms, **settings)
 
     def prepare_speech_context(self, request: SpeechRequest) -> dict:
@@ -372,7 +394,7 @@ class TTSService:
         if len(request.input) > self.cfg.max_input_chars:
             raise ValueError(f"input is {len(request.input)} characters, the limit is {self.cfg.max_input_chars}")
         normalize = request.normalize_text if request.normalize_text is not None else self.cfg.text_normalize
-        text = plain_text(self._parse_ssml(request.input)) if is_ssml(request.input) else request.input
+        text = plain_text(self._parse_ssml(request.input)) if is_ssml(request.input) else EVENT_RE.sub(" ", request.input)  # event tags are sounds, not readings
         with _FRONTEND_LOCK:
             prepared = prepare_text(text, "yue", "pydips", normalize, jyutping=True).strip()
             tokens = text_readings(prepared)
@@ -395,13 +417,17 @@ class TTSService:
         """Chunk `index` of the plan -> waveform (1, T), 24 kHz. Chunk i is drawn with seed + i, so a one-chunk request equals `infer_onnx.py --seed N` on that text,
         up to the level (`normalize_loudness=false` gives that audio exactly)."""
         chunk = plan.chunks[index]
+        events = None
+        if chunk.events_before or chunk.events_after:
+            rng = np.random.default_rng(plan.seed + 7919 * (index + 1))  # which laugh / throat clear: fixed by the request's seed
+            events = [(w, self.events.pick(t, rng), symbol_to_id["<%s>" % t]) for w, tags in (("before", chunk.events_before), ("after", chunk.events_after)) for t in tags]
         with self._lock:
             t0 = time.time()
             wav, info = synthesise_wave(
                 self.acoustic, self.decoder, self.hift, plan.spk_embed, plan.c, chunk.tokens, device=self.device, seed=plan.seed + index, n_timesteps=plan.flow_steps,
                 length_scale=plan.length_scale if chunk.length_scale is None else chunk.length_scale, dp_temperature=plan.dp_temperature, dp_pause_temperature=plan.dp_pause_temperature,
                 prosody_temperature=plan.prosody_temperature, prosody_strength=plan.prosody_strength, use_prosody=plan.use_prosody, decoder_dtype=_DTYPES[self.cfg.precision],
-                vocoder_dtype=_DTYPES[self.cfg.vocoder_precision], trim_edges=plan.trim_edges,
+                vocoder_dtype=_DTYPES[self.cfg.vocoder_precision], trim_edges=plan.trim_edges, events=events,
             )  # fmt: skip
         wav = self._level(plan, wav.float().cpu())
         if chunk.volume_db:  # after the levelling (whose gain comes from the first chunk, volume included, would undo it); lowered, never flattened, at the ceiling
