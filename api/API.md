@@ -83,7 +83,8 @@ JSON in, audio bytes out. Shape of the request follows OpenAI's `/v1/audio/speec
 | `stream` | boolean | `false` | Send the audio as each chunk of the text is ready. See [Streaming](#streaming). |
 | `seed` | integer, 0 to 2^62 | random | Sampling seed. With the same seed, text, clip and settings the audio is the same again. |
 | `speed` | number, 0.25 to 4 | 1.0 | Speaking speed relative to the model's own pace. 0.5 is half as fast. |
-| `flow_steps` | integer, 1 to 50 | 10 | Steps of the flow decoder. Time is linear in it; only 10 has been scored for quality. |
+| `decoder` | `"cfm"` or `"fast"` | server `DECODER` (`cfm`) | Which flow decoder renders the mel. `cfm` is the 10-step CFM decoder (the reference). `fast` is the distilled 1-2 step decoder: about 3x faster end to end on a CPU (see Performance), same CER, speaker similarity and level in the scored test, DNSMOS -0.013 at 2 steps and -0.036 at 1 step, and no difference heard in a blind test. `fast` is `400` on a server that has no fast-decoder weights; `GET /health` says whether it has (`fast_decoder`). |
+| `flow_steps` | integer, 1 to 50 | 10 (`cfm`); 2 (`fast`) | Steps of the flow decoder. Time is linear in it; only 10 has been scored for the `cfm` decoder. With `decoder: "fast"` it must be 1 or 2 (`400` otherwise), the two counts that were evaluated. |
 | `prosody` | boolean | on | Sample the decoder's input features with ProsodyCFM. `true` is an error if the server's model has none. |
 | `normalize_text` | boolean | on | Read out numbers, dates, money and symbols before synthesis (`100` becomes the words, not digits). |
 | `normalize_loudness` | boolean | on | Level the speech to about -20 dBFS RMS. `false` gives the vocoder's own level (varies about 12 dB with the voice, clips for some). |
@@ -91,6 +92,7 @@ JSON in, audio bytes out. Shape of the request follows OpenAI's `/v1/audio/speec
 | `dp_temperature` | number, 0 to 2 | 0.3 | Randomness of the durations of speech sounds. |
 | `prosody_temperature` | number, 0 to 2 | 0.5 | Randomness of the ProsodyCFM pitch and energy features. |
 | `prosody_strength` | number, 0 to 1 | 0.75 | How much ProsodyCFM detail to keep. 0 is the encoder's phone mean (same as `prosody=false`), 0.3â€“0.5 keeps intonation but closer to the phones. |
+| `min_e_nucleus` | integer, 0 to 6 | 0 (off) | A floor, in frames of 20 ms (before the speed), for the sampled length of the vowel in syllables with `e` before `ng` or `k` (zeng, geng, seng, ceng, leng, zek ...). The duration sampler tends to shorten that `e` until it is heard as `i`; 3 fixes about two of three such cases for the words that really have `e` (geng, zeng, leng), 4 is stronger. Costs about one frame per such syllable and makes `heng` worse. Server default: env `MIN_E_NUCLEUS`. |
 | `model`, `voice`, `language`, `prompt_text`, `temperature`, `top_k`, `top_p`, `repetition_penalty`, `pronunciation_fix`, ... | | | Accepted and ignored, so OpenAI and SoulX-Podcast clients work unchanged. The voice always comes from the clip, the front end is always Cantonese, and English words inside the text are read in English. |
 
 ### Response
@@ -158,7 +160,7 @@ The reading of a word can differ from what you expect (here the segmenter cut `é
 No key needed.
 
 - `GET /` returns `{"name": "JyutVoice TTS API", "version": "1.0.0", "status": "running", "docs": "/docs"}`.
-- `GET /health` returns `200` with `{"status": "healthy", "model_loaded": true, "device": "cpu", "duration_model": ..., "prosody": true, "cached_prompts": <n>, "version": ...}`, and `503` while the models are loading (about a minute after start).
+- `GET /health` returns `200` with `{"status": "healthy", "model_loaded": true, "device": "cpu", "duration_model": ..., "prosody": true, "fast_decoder": <bool>, "decoder": "cfm", "cached_prompts": <n>, "version": ...}` (`fast_decoder`: the distilled decoder is loaded, so `decoder: "fast"` works; `decoder`: what a request without the field uses), and `503` while the models are loading (about a minute after start).
 - `GET /docs` is the interactive OpenAPI page; `GET /openapi.json` is the schema.
 
 ## Input text
@@ -316,7 +318,7 @@ What helps a client:
 - Use **`stream: true` with `format: "pcm"`** for anything longer than a sentence, so playback starts after the first chunk.
 - Send **`prompt_cache_id`** after the first request of a voice.
 - Keep each request to what you will play next rather than a whole document; a failed or abandoned request still ties up the server until it finishes.
-- `flow_steps` is the speed dial (linear cost) but quality was only measured at 10.
+- `decoder: "fast"` is the speed dial that was scored: on the blackbox CPU (8 threads, about 4.5 s of audio per sentence, not an idle machine) a sentence took 3.75 s with `cfm` at 10 steps (real-time factor 0.84), 1.27 s with `fast` at 2 steps (0.28) and 1.19 s at 1 step (0.27); the vocoder is then about 0.9 s of that, so fewer steps gain little more. `flow_steps` on the `cfm` decoder is a linear but unscored dial (quality was only measured at 10).
 
 ## Settings (server-side)
 
@@ -324,7 +326,9 @@ These are environment variables of whoever runs the server; they decide the defa
 
 | variable | default | meaning |
 |---|---|---|
-| `FLOW_STEPS` | 10 | default `flow_steps` |
+| `FLOW_STEPS` | 10 | default `flow_steps` of the `cfm` decoder |
+| `DECODER`, `FAST_FLOW_STEPS` | cfm, 2 | the decoder of a request without `decoder`; the step count of `fast` (1 or 2) |
+| `FLOW_STUDENT` | empty | weights of the fast decoder (`student_estimator.pt`); empty means `<PRETRAINED_DIR>/flow_student.pt` if it exists, else the option is not offered. Costs one more copy of the estimator in memory (about 300 MB). A path that does not exist, or `DECODER=fast` without weights, stops the server at start. |
 | `LENGTH_SCALE` | 1.1 | the model's own pace (`speed` is relative to it) |
 | `DP_TEMPERATURE`, `PROSODY_TEMPERATURE` | 0.3, 0.5 | defaults of the two temperatures |
 | `TEXT_NORMALIZE` | true | default `normalize_text` |

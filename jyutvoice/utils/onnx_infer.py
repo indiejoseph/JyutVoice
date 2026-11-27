@@ -1,6 +1,7 @@
 """What the ONNX command line (infer_onnx.py) and the API (api/service.py) share: the text front end, the speaker x-vector of a clip, and the step from the acoustic
 model's output to a waveform (flow decoder + HiFT vocoder, PyTorch). The acoustic model itself is `jyutvoice.utils.onnx_synth.OnnxAcousticModel`."""
 import contextlib
+import copy
 import time
 from typing import Callable, Dict, Optional, Sequence, Tuple
 
@@ -63,6 +64,43 @@ def load_flow_decoder(configs: dict, checkpoint_path: str, device, unpadded_atte
     prefix = "spk_embed_affine_layer."
     affine.load_state_dict({k[len(prefix):]: v for k, v in checkpoint.items() if k.startswith(prefix)})
     return decoder, affine.eval()
+
+
+def load_meanflow_estimator(decoder: torch.nn.Module, checkpoint_path: str, device, affine: Optional[torch.nn.Module] = None) -> torch.nn.Module:
+    """Replace the estimator of `decoder` (from `load_flow_decoder`) by a MeanFlow estimator (`decoder.estimator.*` incl. `time_embed_mixer.weight` of a MeanFlow flow checkpoint, e.g.
+    the converted Chatterbox `s3gen_meanflow` that SoulX-Podcast ships), strictly: the tensors must match one for one. With `affine` the speaker layer is loaded from the same checkpoint
+    (a MeanFlow student may have been tuned with its own). Sample it with `decoder(..., meanflow=True, n_timesteps=1)`; the CFM path stays available only on a separate decoder."""
+    decoder.estimator.enable_meanflow().to(device)
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    prefix = "decoder.estimator."
+    decoder.estimator.load_state_dict({k[len(prefix):]: v for k, v in checkpoint.items() if k.startswith(prefix)})
+    if affine is not None:
+        prefix = "spk_embed_affine_layer."
+        affine.load_state_dict({k[len(prefix):]: v for k, v in checkpoint.items() if k.startswith(prefix)})
+    return decoder.eval()
+
+
+class MeanFlowDecoder:
+    """A flow decoder that samples with the MeanFlow solver, callable like the CFM decoder (`synthesise_wave` takes either): one estimator call per step with the interval end `r`,
+    no classifier-free guidance (it is baked into the distilled weights)."""
+
+    def __init__(self, decoder: torch.nn.Module):
+        self.decoder = decoder
+
+    def __call__(self, **kw):
+        return self.decoder(**kw, meanflow=True)
+
+
+def load_student_decoder(decoder: torch.nn.Module, path: str, device=None) -> MeanFlowDecoder:
+    """The distilled few-step decoder (docs/intmeanflow-decoder-plan.md, S1): a COPY of `decoder` (from `load_flow_decoder`, which stays the CFM teacher) whose estimator is the S1
+    student, i.e. the estimator tensors plus the `time_embed_mixer` of `student_estimator.pt` (or of a training checkpoint, key `student`), loaded strictly. Same speaker layer, same
+    noise buffer as the teacher. Sample it with `n_timesteps` 1 or 2 (what was evaluated)."""
+    student = copy.deepcopy(decoder)
+    device = device if device is not None else next(student.estimator.parameters()).device
+    student.estimator.enable_meanflow().to(device)
+    state = torch.load(path, map_location=device)
+    student.estimator.load_state_dict(state["student"] if isinstance(state, dict) and "student" in state else state)
+    return MeanFlowDecoder(student.eval())
 
 
 def to_16k_mono(waveform: torch.Tensor, sample_rate: int) -> torch.Tensor:

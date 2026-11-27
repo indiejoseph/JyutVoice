@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from typing import Optional
 
 PRECISIONS = ("fp32", "bf16", "fp16")
+DECODERS = ("cfm", "fast")  # the 10-step CFM flow decoder, or the distilled few-step one
+FAST_STEPS = (1, 2)  # the step counts the fast decoder was evaluated at
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -26,6 +28,11 @@ class APIConfig:
     events_dir: str = os.getenv("EVENTS_DIR", "")  # real event sounds for the text tags <laugh> <throat> (jyutvoice/utils/event_library.py); empty: <onnx_dir>/events if it exists
     pretrained_dir: str = os.getenv("PRETRAINED_DIR", "pretrained_models")
     decoder_config: str = os.getenv("DECODER_CONFIG", "configs/onnx_infer.yaml")
+    # The fast decoder (docs/intmeanflow-decoder-plan.md, S1): the flow estimator distilled to 1-2 steps, about 3x faster end to end on a CPU than the 10-step CFM decoder (the vocoder is
+    # then most of the time). FLOW_STUDENT = its weights (`student_estimator.pt` of scripts/train_s1.py); empty = <PRETRAINED_DIR>/flow_student.pt if that file exists, else the option is
+    # not offered (decoder=fast is refused). It costs one more copy of the estimator in memory (about 300 MB). DECODER = which decoder a request without `decoder` uses.
+    flow_student: str = os.getenv("FLOW_STUDENT", "")
+    decoder: str = os.getenv("DECODER", "cfm")
 
     # Where the flow decoder and the vocoder (PyTorch) run: "cpu", "cuda" or "cuda:N" (the GPU image, docker/docker-compose.gpu.yml; the small ONNX acoustic model stays on the CPU).
     # PRECISION: "fp32", or "bf16" / "fp16" to run the flow decoder under torch.autocast (weights stay fp32, the Euler state stays fp32); VOCODER_PRECISION does the same for HiFT.
@@ -75,11 +82,13 @@ class APIConfig:
 
     # Synthesis defaults (a request can override flow_steps, speed, seed, prosody, normalize_text, normalize_loudness, trim_edges, dp_temperature, prosody_temperature)
     flow_steps: int = int(os.getenv("FLOW_STEPS", "10"))  # flow decoder steps: on a CPU the cost is linear in it (5 took 0.6 of the time of 10)
+    fast_flow_steps: int = int(os.getenv("FAST_FLOW_STEPS", "2"))  # steps of the fast decoder, 1 or 2 (1: DNSMOS -0.036 against the CFM decoder, CI [-0.051, -0.020]; 2: -0.013, CI contains 0; +0.08 s)
     length_scale: float = float(os.getenv("LENGTH_SCALE", "1.1"))  # 1.0 renders the English-capable model about 10% faster than the teacher (median length ratio 0.90), 1.1 matches it (0.99)
     dp_temperature: float = float(os.getenv("DP_TEMPERATURE", "0.3"))
     dp_pause_temperature: float = float(os.getenv("DP_PAUSE_TEMPERATURE", "1.0"))
     prosody_temperature: float = float(os.getenv("PROSODY_TEMPERATURE", "0.5"))
     prosody_strength: float = float(os.getenv("PROSODY_STRENGTH", "0.75"))
+    min_e_nucleus: int = int(os.getenv("MIN_E_NUCLEUS", "0"))  # 0 = off; 3 or 4: floor (frames) for the nucleus of e before ng / k, see jyutvoice.utils.onnx_synth.e_nucleus_indices
     warmup: bool = _env_bool("WARMUP", True)
 
     # Service
@@ -91,6 +100,10 @@ class APIConfig:
             raise ValueError("CORS_ALLOW_CREDENTIALS=true cannot be used with CORS_ALLOWED_ORIGINS=*")
         if not re.fullmatch(r"cpu|cuda(:\d+)?", self.device):
             raise ValueError(f"DEVICE must be cpu, cuda or cuda:N, not {self.device!r}")
+        if self.decoder not in DECODERS:
+            raise ValueError(f"DECODER must be cfm or fast, not {self.decoder!r}")
+        if self.fast_flow_steps not in FAST_STEPS:
+            raise ValueError(f"FAST_FLOW_STEPS must be 1 or 2, not {self.fast_flow_steps!r}")
         for name in ("precision", "vocoder_precision"):
             if getattr(self, name) not in PRECISIONS:
                 raise ValueError(f"{name.upper()} must be fp32, bf16 or fp16, not {getattr(self, name)!r}")

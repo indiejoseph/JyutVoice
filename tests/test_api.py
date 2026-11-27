@@ -175,6 +175,7 @@ def make_service(tmp_path=None, **cfg):
     svc._cache = OrderedDict()
     svc._cache_lock = threading.Lock()
     svc._lock = threading.Lock()
+    svc.fast_decoder = None  # the distilled few-step decoder (FLOW_STUDENT): absent unless a test sets one
     svc.calls = []
 
     def speaker(payload):
@@ -388,12 +389,13 @@ def test_without_levelling_the_output_is_the_vocoders_own_with_its_old_ceiling(m
     assert torch.equal(svc._synthesise(plan, 1), sine(0.3))
 
 
-def planned(monkeypatch, cfg=None, **request):
+def planned(monkeypatch, cfg=None, fast=False, **request):
     import numpy as np
 
     import api.service as service
 
     svc = make_service(**(cfg or {}))
+    svc.fast_decoder = object() if fast else None
     svc.acoustic = SimpleNamespace(add_blank=True, max_tokens=100, has_prosody=True)
     monkeypatch.setattr(service, "prepare_text", lambda text, lang, segmentation, normalize, jyutping=False: text)
     monkeypatch.setattr(service, "text_tokens", lambda text, lang, add_blank, jyutping=False: {"x": np.zeros((1, 2 * len(text) + 1), dtype=np.int64)})
@@ -475,7 +477,7 @@ class FakeService:
         return self.loaded
 
     def info(self):
-        return {"duration_model": "flow", "prosody": True, "cached_prompts": 2}
+        return {"duration_model": "flow", "prosody": True, "fast_decoder": True, "decoder": "cfm", "cached_prompts": 2}
 
     def prepare_speech_context(self, request):
         self.requests.append(request)
@@ -526,8 +528,8 @@ def test_root_and_health_need_no_key(client):
     health = client.get("/health")
     assert health.status_code == 200
     assert health.json() == {
-        "status": "healthy", "model_loaded": True, "device": "cpu", "precision": "fp32", "vocoder_precision": "fp32", "duration_model": "flow", "prosody": True, "cached_prompts": 2,
-        "version": "1.0.0",
+        "status": "healthy", "model_loaded": True, "device": "cpu", "precision": "fp32", "vocoder_precision": "fp32", "duration_model": "flow", "prosody": True, "fast_decoder": True, "decoder": "cfm",
+        "cached_prompts": 2, "version": "1.0.0",
     }  # fmt: skip
     client.fake.loaded = False
     assert client.get("/health").status_code == 503
@@ -939,3 +941,67 @@ def test_event_tags_without_a_library_or_a_sound_or_speech_are_refused(monkeypat
     with pytest.raises(ValueError, match="needs speech"):
         plan("<laugh>")
     assert [c.text.strip() for c in plan("a < b").chunks] == ["a < b"]  # only the five tags are special
+
+
+# ---- the fast (distilled few-step) decoder option ---------------------------------------------------------------------------------------------------------
+
+
+def test_the_default_decoder_is_the_cfm_one_and_nothing_changes_for_old_requests(monkeypatch):
+    plan = planned(monkeypatch)
+    assert plan.decoder == "cfm" and plan.flow_steps == 10
+    plan = planned(monkeypatch, fast=True, flow_steps=5)
+    assert plan.decoder == "cfm" and plan.flow_steps == 5  # a server that has the student still serves a plain request with the teacher
+
+
+def test_decoder_fast_takes_one_or_two_steps_and_defaults_to_the_servers_setting(monkeypatch):
+    plan = planned(monkeypatch, fast=True, decoder="fast")
+    assert plan.decoder == "fast" and plan.flow_steps == 2  # FAST_FLOW_STEPS: 2 steps, the measured margin (1 step: DNSMOS -0.036 with a CI that excludes 0; 2 steps -0.013)
+    assert planned(monkeypatch, fast=True, decoder="fast", flow_steps=1).flow_steps == 1
+    assert planned(monkeypatch, cfg={"fast_flow_steps": 1}, fast=True, decoder="fast").flow_steps == 1
+    for steps in (3, 10):
+        with pytest.raises(ValueError, match="1 or 2"):
+            planned(monkeypatch, fast=True, decoder="fast", flow_steps=steps)
+
+
+def test_decoder_fast_without_the_student_weights_is_refused_and_says_why(monkeypatch):
+    with pytest.raises(ValueError, match="FLOW_STUDENT"):
+        planned(monkeypatch, decoder="fast")
+
+
+def test_the_server_default_decoder_can_be_the_fast_one_and_a_request_can_go_back(monkeypatch):
+    plan = planned(monkeypatch, cfg={"decoder": "fast"}, fast=True)
+    assert plan.decoder == "fast" and plan.flow_steps == 2
+    plan = planned(monkeypatch, cfg={"decoder": "fast"}, fast=True, decoder="cfm")
+    assert plan.decoder == "cfm" and plan.flow_steps == 10  # back to the teacher with the teacher's step count, not the fast one's
+
+
+def test_the_decoder_and_fast_steps_settings_are_checked():
+    assert APIConfig(decoder="cfm").decoder == "cfm" and APIConfig(decoder="fast").decoder == "fast" and APIConfig().fast_flow_steps == 2
+    with pytest.raises(ValueError, match="DECODER"):
+        APIConfig(decoder="turbo")
+    for steps in (0, 3):
+        with pytest.raises(ValueError, match="FAST_FLOW_STEPS"):
+            APIConfig(fast_flow_steps=steps)
+
+
+def test_the_request_field_is_cfm_or_fast_and_reaches_the_service(client):
+    assert SpeechRequest(input="x").decoder is None  # the server's default applies
+    assert client.post("/v1/audio/speech", json={**BODY, "decoder": "fast"}, headers=AUTH).status_code == 200
+    assert client.fake.requests[-1].decoder == "fast"
+    assert client.post("/v1/audio/speech", json={**BODY, "decoder": "turbo"}, headers=AUTH).status_code == 422
+
+
+def test_a_fast_plan_is_synthesised_with_the_student_and_a_cfm_plan_with_the_teacher(monkeypatch):
+    import api.service as service
+
+    seen = []
+    svc = make_service()
+    svc.acoustic = svc.hift = None
+    svc.decoder, svc.fast_decoder = "teacher", "student"
+    svc.device = torch.device("cpu")
+    monkeypatch.setattr(service, "synthesise_wave", lambda acoustic, decoder, *args, seed, n_timesteps, **kwargs: (seen.append((decoder, n_timesteps)) or sine(0.1), {"frames": 1, "t_acoustic": 0.0, "t_vocoder": 0.0}))
+    fast = plan_of(1, None)
+    fast.decoder, fast.flow_steps = "fast", 1
+    svc._synthesise(fast, 0)
+    svc._synthesise(plan_of(1, None), 0)
+    assert seen == [("student", 1), ("teacher", 10)]

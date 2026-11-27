@@ -27,9 +27,15 @@ are never trained. The voice comes from the x-vector of a reference clip. Everyt
 | [training.md](training.md) | you train anything, build data, or need to know what the checkpoints are |
 | [inference-and-api.md](inference-and-api.md) | you export ONNX, run `infer_onnx.py`, run/change the HTTP API and its Docker image, or want working SSML requests (pauses, speed, volume, pronunciation) with measured results |
 | [../api/API.md](../api/API.md) | you write a client for the HTTP API: fields, Jyutping input, `/v1/text/jyutping`, streaming, errors, limits |
+| [training-set-d.md](training-set-d.md) | you work on **set D**, the November 2026 retrain on winrex2 (arms D-base, D-swap, D-relabel, D-labels: drop list, same-speaker x-vector swap, run22-corrected readings, retrained encoder), its evaluation harness, results and listening verdicts |
 | [checkpoints.md](checkpoints.md) | you need the last known-good weights (checksums, recipes) or want to switch back after an experiment |
 | [evaluation.md](evaluation.md) | you need to judge a change: which metrics exist, what each can and cannot tell |
+| [dataset-v1.md](dataset-v1.md) | you need to know what the v1 weights (set C) were trained on, where each part lives, and what is unknown about its origin and licence |
+| [dataset-correction.md](dataset-correction.md) | you work on the text labels of the speech dataset (`speech-dataset-final` on Genkai): wrong characters, simplified script, particle spelling, the BERT flags, the vocabulary corrector, scoring and the plan; nothing is applied yet |
 | [semantic-prosody.md](semantic-prosody.md) | you work on making prosody follow the meaning of the text (branch `semantic-prosody`): LLM word labels, measured per-word energy / pitch / stretch / pause, the semantic stream, control channels |
+| [duration-prosody-review.md](duration-prosody-review.md) | you change the duration sampler or ProsodyCFM, or want to know how recent TTS systems model duration, prosody and delivery: measured findings on the shipped weights (independent per-token / per-frame sampling, pace set by the x-vector), a no-training correlated-noise test, ranked recommendations, sourced references |
+| [phase1-coupled-delivery.md](phase1-coupled-delivery.md) | you ask why flat voices stay flat or whether to couple the duration / prosody samplers: the Step 0 decoupling probe, the parked Phase 1 run and its listening verdict |
+| [intmeanflow-decoder-plan.md](intmeanflow-decoder-plan.md) | you work on the next research track: a 1-2 step distilled flow decoder with F0 / energy conditioning (draft plan, gates, cost estimates; nothing run) |
 | [control-tags.md](control-tags.md) | you work on event tokens (laugh, breath, cough, throat clear, cry): what was measured, data sources per tag, the row recipe, the pilot |
 | [decisions-and-known-issues.md](decisions-and-known-issues.md) | **before proposing anything**: decisions already taken, negative results, known problems, gotchas |
 

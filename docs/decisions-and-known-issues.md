@@ -52,6 +52,18 @@ Found by running the test inputs of a sibling Cantonese TTS service's normaliser
 - Right already: `$100`, `$1,250`, `€20`, `£5`, `￥100`, `$13.5`, `20%`, `3.5%`, `10:30`, `9:00`, `2024年10月21日`, `3.14`, the sentence around a symbol (`係 哋 噉 啊` untouched).
 - Symbols or digits only go to the Cantonese graph when the sentence has a Chinese character; a bare `$13.5` or `HKD100` goes to the English normaliser (`thirteen point five dollars`).
 
+### 咁 as the connective ("then, in that case") is read gam3, should be gam2 (found 2026-11-25 by listening; not fixed)
+
+`咁我哋仲可以返屋企嗎？` -> `gam3 ngo5 dei6 …`; the same sentence written with 噉 gives gam2. `colloquial.py` rule 3 only covers 咁 directly before a punctuation mark or the end of the text, so the clause-initial connective
+before a pronoun falls through to ToJyutping's gam3 (the degree word: 咁大, 咁多).
+
+Measured with `scripts/probe_char_heard.py` (zjg shards against run22's heard Jyutping, 4,106 aligned 咁 and 13,276 aligned 噉; results in `tmp/gam_probe.json`, `tmp/gam_ctx.jsonl`, not committed):
+- zjg's writers spell the connective 噉 (label gam2, heard gam2 89%), so the training labels are mostly right and zjg cannot teach the 咁 spelling: only 185 咁 are clause-initial, 94% of them the degree word
+  (咁啱 38, 咁大 33, 咁多 27, all heard gam3), and only 4 are heard gam2 (two are the connective: `咁 點 好 呢`, `咁 佢 兩個 唯有 …`).
+- 咁 labelled gam3 is heard gam3 83% and gam2 13% overall. The gam2 share concentrates in the manner use after 係 (36%), 聲 (34%), 停 (29%), 亂 (21%), 猛 (13%) and in 咁遠 (21%); gam3 stays the majority there, so no wholesale relabel.
+- Proposed fix (not applied; it needs the maintainer's go because it changes the front end): clause-initial 咁 followed by 我 你 佢 呢 嗰 點 就 仲 係 -> gam2, not before 唔 (`咁 唔 捨得` is the degree word) or before an adjective.
+  Only about three zjg rows can check it, so test it on a spoken-Cantonese corpus first.
+
 ### Other open items
 
 - The English-capable pipeline is **not** designated "best": `checkpoints/best/` still holds the Cantonese-only best, and the newer pipeline costs about +1 point adjusted Cantonese SER
@@ -65,7 +77,7 @@ Found by running the test inputs of a sibling Cantonese TTS service's normaliser
 - **Semantic prosody** (the model does not know what the words mean; the redesign keeps the phone encoder as it is and lets semantic features condition the prosody stages) lives on branch `semantic-prosody`, started from the tip of `prosody-cfm`.
   The data pipeline, semantic stream, control channels, trainer flags and evaluation script are written and tested; **nothing is trained on real data yet** and the duration sampler, ONNX path and API do not use it. See [semantic-prosody.md](semantic-prosody.md).
 - `tests/test_number_utils.py` is stale (11 failures also on a clean checkout of the base commit) and is deselected in the standard run.
-- **Faster flow decoder: a 1-step MeanFlow estimator in place of CosyVoice2's CFM (proposed 2026-11-05, NOT run). Speed is wanted, not only quality.** On a CPU the flow decoder and HiFT take nearly all the time
+- **Faster flow decoder: a 1-step MeanFlow estimator in place of CosyVoice2's CFM (proposed 2026-11-05; first run 2026-11-10, see "Result" below; not deployed). Speed is wanted, not only quality.** On a CPU the flow decoder and HiFT take nearly all the time
   (see [inference-and-api.md](inference-and-api.md)), so this is where the speed is. What was established (comparison of the SoulX-Podcast flow with the one used here, weights loaded on CPU):
   - SoulX's flow stage is CosyVoice2's `CausalMaskedDiffWithXvec` + `CausalConditionalCFM` (6561 tokens at 25 Hz, 2 mel frames per token, speaker affine 192 -> 80, cosine time schedule, CFG 0.7); it adds a 15-step default
     and an optional MeanFlow path (an end-time input `r`, no CFG, 1 step).
@@ -86,6 +98,39 @@ Found by running the test inputs of a sibling Cantonese TTS service's normaliser
     to paired renders. **Gate:** syllable error within about 0.3 points of CFM-10, speaker similarity not lower than CFM-5, no new clipping, and a speed-up large enough to matter (at least 2 times on flow + HiFT).
   - Before shipping anything from it: check the license of the Chatterbox weights (not checked), and re-export the ONNX decoder if the decoder is ever moved into the ONNX path (today it runs in PyTorch).
   - Related: it does not touch prosody (the problems in [semantic-prosody.md](semantic-prosody.md)) or the decoder prompt; HiFT becomes the next bottleneck.
+  - **Result of the first run (2026-11-10).** Code: `CausalConditionalDecoder.enable_meanflow()` and `forward(..., r=)`, `CausalConditionalCFM.forward(..., meanflow=True)` (`solve_meanflow`: uniform time grid, one estimator call per step, no CFG),
+    `onnx_infer.load_meanflow_estimator` (loads SoulX's `tmp/meanflow_model/flow.pt` estimator strictly, 911 tensors incl. `time_embed_mixer.weight`), `tests/test_meanflow_decoder.py`. Off by default; the CFM path is bit-identical (mel hashes at CFM-10 and CFM-5 before and after).
+    Setup: deployed set C, 4 voices (yue-low-1, yue-high-1, zoeng, demo-1) x 18 sentences (12 Cantonese, 6 code-mixed) = 72 utterances per condition, the same seed per sentence (so the same durations and ProsodyCFM draw), only the flow decoder differs, GPU fp32;
+    scripts in `tmp/meanflow/` (git-ignored: `render.py`, `score.py`, `cpu_time.py`). CER is the R8 ASR text against the input text (NOT the syllable error rate of the plan; ASR spelling variants add the same noise to every condition). The local machine has no WeTextProcessing (the sentences hold no digits).
+
+    | condition | CER % | paired change vs CFM-10 (95% CI) | CAMPPlus to the conditioning x-vector | speech level dB | samples at the limiter % | GPU decoder time (median) |
+    |---|---|---|---|---|---|---|
+    | CFM-10 (today) | 2.95 | - | 0.755 | -12.4 | 0.17 | 0.418 s |
+    | CFM-5 | 3.57 | +0.63 [-0.29, +2.16] | 0.731 | -11.0 | 0.64 | 0.209 s |
+    | MeanFlow-1 | 2.72 | -0.22 [-0.60, 0.00] | 0.741 | -12.8 | 0.15 | 0.063 s |
+    | MeanFlow-2 | 3.32 | +0.37 [-0.08, +1.11] | 0.749 | -14.7 | 0.02 | 0.096 s |
+    | MeanFlow-4 | 3.32 | +0.37 [0.00, +1.03] | 0.748 | -16.5 | 0.003 | 0.180 s |
+
+    MeanFlow with its own speaker layer (`spk_embed_affine_layer` from the same checkpoint) is the same as with ours (CER 2.72, similarity 0.740). The first and last 150 ms are no louder than CFM-10's (the edge trim still applies).
+    Cost: one estimator pass on 5 s of mel is 33.1 GFLOP; CFM-10 is 10 steps x a CFG batch of 2 = 661 GFLOP, MeanFlow-1 33 GFLOP (20x fewer). On the CPU (6 threads; the machine's load was 6 to 13 on 12 cores, so wall times are noisy): a 5.4 s sentence, decoder 6.3 s -> 0.27 s,
+    the whole synthesis call 7.5 s -> 1.3 s (about 5.7x), with HiFT (about 1.0 s) then 75-80% of the call, as predicted. Reading: MeanFlow-1 loses nothing measurable at this sample size on intelligibility, level or clipping, and its CAMPPlus similarity is 0.014 below CFM-10 and 0.010 above CFM-5;
+    two and four steps are not better than one (quieter, slightly higher CER), so the weights look tuned for one or two steps. Mel distance to CFM-10 (0.46 for MeanFlow-1 against 0.30 for CFM-5) only says it is a different sampler, not that it is worse.
+    **Gate status:** syllable error within about 0.3 points (CER -0.22, inside its CI, 72 short utterances): met on this measure; speaker similarity not below CFM-5: met (CAMPPlus only: ECAPA could not be run, `speechbrain` is missing, and CAMPPlus is the model the conditioning comes from, so it flatters);
+    no new clipping: met; at least 2x on flow + HiFT: met on the CPU estimate (5.7x). **Not done:** the maintainer's listening (blind page `tmp/meanflow/listen/index.html`, players A / B / C = CFM-10, MeanFlow-1, CFM-5 in a shuffled order per row, key in `blind_key.json`),
+    the syllable error rate with run22, a quiet-machine CPU timing, the end-of-chunk tail beyond the 150 ms check, the Chatterbox weights' licence (the Chatterbox code is reported MIT, the MeanFlow weights are not verified), and moving the decoder into the ONNX path.
+  - **Why the MeanFlow estimator accepts this repo's `decoder_h` (checked 2026-11-10).** The estimator only sees `mu` (the flow encoder's output, which this model predicts from text), never a speech token or the token embedding, so no embedding is loaded. The MeanFlow checkpoint is a lightly changed copy of
+    CosyVoice2's flow: token embedding (6561 x 512) cosine 1.0000 with CosyVoice2's (largest difference 0.012), encoder 206 tensors minimum cosine 0.994 (median 0.9998), `encoder_proj` 0.9995. Direct check (`tmp/meanflow/mu_check.py`, 12 real clips of 1.8-12 s -> `speech_tokenizer_v2` tokens -> both encoders): `mu` frame cosine 0.990 on average (lowest frame 0.95),
+    but the relative difference is 15.6% of the norm, so close in direction, not identical. Decoding both with the same noise: swapping the encoder moves MeanFlow-1's mel (mel L1 0.215) about as much as it moves CFM-10's (0.247), so MeanFlow is not specially sensitive to it. ASR round trip, mean CER against the original's ASR text:
+    MeanFlow-1 on CosyVoice2 `mu` 0.113, on its own `mu` 0.081; CFM-10 on CosyVoice2 `mu` 0.085, on MeanFlow's 0.081. All of that gap is one hard clip (`clip5`: a person's name and an English word; every condition garbles it, MeanFlow-1 on CosyVoice2 `mu` most: CER 0.72 against 0.31-0.36); the other 11 are equal or within a word
+    (two clips were cut to 12 s while the reference ASR read the whole clip, so absolute CERs are inflated, the comparison is paired). A hint, from one clip, that MeanFlow-1 prefers its own encoder's `mu` on hard material. The 72-utterance sweep above (predicted `mu`) splits the same way for both kinds of sentence: Cantonese CER 3.33% (CFM-10) vs 3.22% (MeanFlow-1),
+    code-mixed 2.17% vs 1.73%. If hard sentences (names, English) turn out worse in listening, the fix is to train the text side against the MeanFlow encoder's `mu`, or to distil our own student from CosyVoice2's flow.
+  - **Listening verdict (maintainer, 2026-11-10, blind page of 24 rows: 4 voices x 6 sentences, players = CFM-10, MeanFlow-1, CFM-5).** In every row one player had bad quality, never CFM-10. Rows 1 and 3 (sentence 3, `demo-1`, `yue-low-1`): MeanFlow-1 bad; rows 4 and 5 (sentence 3 `zoeng`, sentence 5 `demo-1`): CFM-5 bad.
+    Prediction from the energy above 4 kHz (MeanFlow-1 minus CFM-10: +3.6 and +2.6 dB where it was bad, +0.7 and +1.1 where it was fine), confirmed by ear on five more rows: MeanFlow-1 bad on `demo-1` and `yue-high-1` (rows 13, 14), fine on `zoeng` (rows 8, 16, 24). So **the existing MeanFlow weights are voice-dependent, not uniformly worse:
+    brighter voices (`demo-1`, `yue-high-1`, +3 to +4 dB above 4 kHz) get a hiss, `zoeng` (about +0.3 to +1.9 dB) does not, and the 5-step baseline fails on other rows. They do not reliably beat CFM-5, so the gate "speaker similarity / intelligibility" was met but the listening gate was NOT. R8 error and CAMPPlus similarity cannot see this defect: a perceptual score and a per-voice
+    breakdown belong in the gate.** Band analysis of the 72 renders (mean log-mel of MeanFlow-1 minus CFM-10 on speech and on the quietest frames): no single mechanism; `yue-low-1` is about +0.4 nats louder in every band in speech frames, `yue-high-1` +0.3 at 3-8 kHz, `demo-1` mostly in the quiet frames (+0.15 to +0.33: hiss between words), `zoeng` slightly lower at 5-8 kHz.
+    This matches the IntMeanFlow paper's finding that plain MeanFlow keeps word error and similarity but loses perceptual quality (UTMOS 3.96 against the teacher's 4.36, CMOS -0.73), while distillation from the CosyVoice2 teacher recovers it (CMOS -0.03).
+    **Proposed next (not started):** distil our own 1-step student from the frozen CosyVoice2 flow, IntMeanFlow-style (student = the CosyVoice2 estimator plus the `r` time mixer, teacher = CFM-10 with CFG 0.7, no CFG in the student, data = our `decoder_h` rows with their x-vectors), gated by: R8 error within about 0.3 points, similarity not below CFM-5, **a perceptual score (DNSMOS on Genkai) within noise of CFM-10, the energy above 4 kHz within about 1 dB of CFM-10 for every voice**, and the maintainer's blind listening on the brighter voices.
+    Interim option, untested by ear: MeanFlow-2 (HF excess +1.3 dB but noisier, 0.096 s against 0.418 s for CFM-10 on the GPU).
 
 ## Decisions and negative results
 

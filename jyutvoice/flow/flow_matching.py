@@ -363,6 +363,7 @@ class CausalConditionalCFM(ConditionalCFM):
         spks=None,
         cond=None,
         streaming=False,
+        meanflow=False,
     ):
         """Forward diffusion
 
@@ -376,6 +377,9 @@ class CausalConditionalCFM(ConditionalCFM):
             spks (torch.Tensor, optional): speaker ids. Defaults to None.
                 shape: (batch_size, spk_emb_dim)
             cond: Not used but kept for future purposes
+            meanflow (bool, optional): few-step MeanFlow sampling (the estimator must have `enable_meanflow()` and MeanFlow weights): uniform time grid (no cosine schedule), one
+                estimator call per step with the interval end `r`, no classifier-free guidance (it is baked into the distilled weights). `n_timesteps=1` is the one-step path.
+                Default False: the unchanged CFM path.
 
         Returns:
             sample: generated mel-spectrogram
@@ -385,6 +389,8 @@ class CausalConditionalCFM(ConditionalCFM):
         z = self.rand_noise[:, :, : mu.size(2)].to(mu.device).to(mu.dtype) * temperature
         # fix prompt and overlap part mu and z
         t_span = torch.linspace(0, 1, n_timesteps + 1, device=mu.device, dtype=mu.dtype)
+        if meanflow:
+            return self.solve_meanflow(z, t_span=t_span, mu=mu, mask=mask, spks=spks, cond=cond, streaming=streaming), None
         if self.t_scheduler == "cosine":
             t_span = 1 - torch.cos(t_span * 0.5 * torch.pi)
         return (
@@ -399,3 +405,11 @@ class CausalConditionalCFM(ConditionalCFM):
             ),
             None,
         )
+
+    def solve_meanflow(self, x, t_span, mu, mask, spks, cond, streaming=False):
+        """Euler steps with a MeanFlow estimator: for each consecutive pair (t, r) of `t_span` one estimator call returns the average velocity over [t, r], so x moves by
+        (r - t) * u. A batch of one, no classifier-free guidance (distilled students have it baked in). With a 2-point `t_span` ([0, 1]) it is one step."""
+        for t, r in zip(t_span[:-1], t_span[1:]):
+            u = self.estimator(x, mask, mu, t.unsqueeze(0), spks, cond, streaming, r.unsqueeze(0))
+            x = x + (r - t) * u
+        return x.float()

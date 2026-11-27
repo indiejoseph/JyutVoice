@@ -26,7 +26,7 @@ import torch  # before onnxruntime (see infer_onnx.py)
 from hyperpyyaml import load_hyperpyyaml
 
 from api.audio import CEILING, SAMPLE_RATE, apply_level, decode_audio, level_gain, tensor_to_pcm16_bytes, wav_bytes_from_pcm, wav_header
-from api.config import APIConfig, config
+from api.config import FAST_STEPS, APIConfig, config
 from api.models import JyutpingRequest, SpeechRequest
 from api.text_split import split_text
 from jyutvoice.text.events import EVENT_RE, Event, has_events, split_events
@@ -35,7 +35,7 @@ from jyutvoice.text.jyutping_output import jyutping_string, text_readings
 from jyutvoice.text.ssml import MAX_RATE, MIN_RATE, Pause, Speech, is_ssml, parse_ssml, plain_text
 from jyutvoice.text.symbols import symbol_to_id
 from jyutvoice.utils.event_library import EventLibrary
-from jyutvoice.utils.onnx_infer import extract_spk_embedding, load_flow_decoder, prepare_text, synthesise_wave, to_16k_mono
+from jyutvoice.utils.onnx_infer import extract_spk_embedding, load_flow_decoder, load_student_decoder, prepare_text, synthesise_wave, to_16k_mono
 from jyutvoice.utils.onnx_synth import OnnxAcousticModel, load_session, text_tokens
 
 logger = logging.getLogger(__name__)
@@ -87,10 +87,12 @@ class SpeechPlan:
     prosody_temperature: float
     use_prosody: bool = True
     prosody_strength: float = 0.75
+    min_e_nucleus: int = 0  # 0 = off: floor (frames) for the nucleus of `e` before ng / k (onnx_synth.e_nucleus_indices)
     trim_edges: bool = True  # silence the decoder's noise floor in the pad frames at both ends of every chunk (jyutvoice.utils.edge_trim)
     level_dbfs: Optional[float] = None  # speech RMS to level the output to; None leaves the vocoder's own level (limited at CEILING)
     gain: Optional[float] = None  # set by the first chunk, used by all of them
     lead_ms: int = 0  # silence before the first chunk (an SSML <break> that comes first)
+    decoder: str = "cfm"  # "cfm": the 10-step CFM flow decoder, "fast": the distilled few-step one (TTSService.fast_decoder); flow_steps counts that decoder's steps
 
 
 def _split_prepared(text: str, tokens_of, max_tokens: int) -> List[Tuple[str, Dict[str, np.ndarray]]]:
@@ -137,6 +139,7 @@ class TTSService:
             self.acoustic.dp_kind, "yes" if self.acoustic.has_prosody else "no", self.acoustic.max_tokens, m.get("source", {}).get("checkpoint"),
         )  # fmt: skip
         self.decoder, self.spk_affine = load_flow_decoder(configs, os.path.join(cfg.pretrained_dir, "flow_decoder.pt"), self.device)
+        self.fast_decoder = self._load_fast_decoder()
         self.hift = configs["hift"].eval().to(self.device)
         self.hift.load_state_dict(torch.load(os.path.join(cfg.pretrained_dir, "hift.pt"), map_location="cpu"))
         self.hift.audio_limit = _VOCODER_UNLIMITED  # `_level` limits and levels the audio instead, from its true level
@@ -148,6 +151,21 @@ class TTSService:
         if cfg.warmup:
             self._warmup()
         self._loaded = True
+
+    def _load_fast_decoder(self):
+        """The distilled few-step decoder (a MeanFlowDecoder) from FLOW_STUDENT / <pretrained_dir>/flow_student.pt, or None when there is no such file. A server set to DECODER=fast
+        without the weights, or a FLOW_STUDENT that does not exist, does not start: silently serving the slow decoder would hide a mistake."""
+        cfg = self.cfg
+        path = cfg.flow_student or os.path.join(cfg.pretrained_dir, "flow_student.pt")
+        if not os.path.exists(path):
+            if cfg.flow_student or cfg.decoder == "fast":
+                raise FileNotFoundError(f"the fast decoder weights {path} do not exist (FLOW_STUDENT / DECODER=fast)")
+            logger.info("fast decoder: not offered (no %s)", path)
+            return None
+        t0 = time.time()
+        fast = load_student_decoder(self.decoder, path, self.device)
+        logger.info("fast decoder: %s loaded in %.1f s (default %s, %d steps)", path, time.time() - t0, cfg.decoder, cfg.fast_flow_steps)
+        return fast
 
     def _warmup(self) -> None:
         """One short synthesis: loads the pydips model and the WeTextProcessing graphs, and warms ONNX Runtime and PyTorch, so the first request is not slow."""
@@ -161,6 +179,11 @@ class TTSService:
             self.acoustic, self.decoder, self.hift, spk, c, plan.chunks[0].tokens, device=self.device, seed=0, n_timesteps=2, decoder_dtype=_DTYPES[self.cfg.precision],
             vocoder_dtype=_DTYPES[self.cfg.vocoder_precision],
         )  # fmt: skip
+        if self.fast_decoder is not None:
+            synthesise_wave(
+                self.acoustic, self.fast_decoder, self.hift, spk, c, plan.chunks[0].tokens, device=self.device, seed=0, n_timesteps=1, decoder_dtype=_DTYPES[self.cfg.precision],
+                vocoder_dtype=_DTYPES[self.cfg.vocoder_precision],
+            )  # fmt: skip
         logger.info("warm-up done in %.1f s", time.time() - t0)
 
     def is_loaded(self) -> bool:
@@ -171,7 +194,7 @@ class TTSService:
             cached = len(self._cache)
         return {
             "device": str(self.device), "precision": self.cfg.precision, "vocoder_precision": self.cfg.vocoder_precision,
-            "duration_model": self.acoustic.dp_kind, "prosody": self.acoustic.has_prosody, "cached_prompts": cached,
+            "duration_model": self.acoustic.dp_kind, "prosody": self.acoustic.has_prosody, "fast_decoder": self.fast_decoder is not None, "decoder": self.cfg.decoder, "cached_prompts": cached,
         }  # fmt: skip
 
     # ---- the reference voice ------------------------------------------------------------------------------------------------------------------------
@@ -299,8 +322,8 @@ class TTSService:
     def _defaults(self) -> dict:
         cfg = self.cfg
         return {
-            "flow_steps": cfg.flow_steps, "length_scale": cfg.length_scale, "dp_temperature": cfg.dp_temperature,
-            "dp_pause_temperature": cfg.dp_pause_temperature, "prosody_temperature": cfg.prosody_temperature, "prosody_strength": cfg.prosody_strength,
+            "decoder": cfg.decoder, "flow_steps": cfg.fast_flow_steps if cfg.decoder == "fast" else cfg.flow_steps, "length_scale": cfg.length_scale, "dp_temperature": cfg.dp_temperature,
+            "dp_pause_temperature": cfg.dp_pause_temperature, "prosody_temperature": cfg.prosody_temperature, "prosody_strength": cfg.prosody_strength, "min_e_nucleus": cfg.min_e_nucleus,
             "use_prosody": self.acoustic.has_prosody, "seed": 0, "trim_edges": cfg.trim_edges,
             "level_dbfs": cfg.output_level_dbfs if cfg.normalize_loudness else None,
         }  # fmt: skip
@@ -366,8 +389,16 @@ class TTSService:
             raise ValueError(f"input is {len(request.input)} characters, the limit is {self.cfg.max_input_chars}")
         cache_id, spk_embed, c = self._voice(request)
         settings = self._defaults()
+        if request.decoder is not None and request.decoder != settings["decoder"]:
+            settings["decoder"] = request.decoder
+            settings["flow_steps"] = self.cfg.fast_flow_steps if request.decoder == "fast" else self.cfg.flow_steps  # each decoder's own default step count
         if request.flow_steps is not None:
             settings["flow_steps"] = request.flow_steps
+        if settings["decoder"] == "fast":
+            if self.fast_decoder is None:
+                raise ValueError("decoder=fast is not available on this server: it has no fast decoder weights (FLOW_STUDENT, or flow_student.pt in the pretrained directory)")
+            if settings["flow_steps"] not in FAST_STEPS:
+                raise ValueError(f"decoder=fast takes flow_steps 1 or 2, not {settings['flow_steps']}")
         if request.speed is not None:
             settings["length_scale"] = self.cfg.length_scale / request.speed
         if request.dp_temperature is not None:
@@ -376,6 +407,8 @@ class TTSService:
             settings["prosody_temperature"] = request.prosody_temperature
         if request.prosody_strength is not None:
             settings["prosody_strength"] = request.prosody_strength
+        if request.min_e_nucleus is not None:
+            settings["min_e_nucleus"] = request.min_e_nucleus
         if request.prosody is not None:
             if request.prosody and not self.acoustic.has_prosody:
                 raise ValueError("this model was exported without ProsodyCFM: prosody=true is not available")
@@ -424,9 +457,10 @@ class TTSService:
         with self._lock:
             t0 = time.time()
             wav, info = synthesise_wave(
-                self.acoustic, self.decoder, self.hift, plan.spk_embed, plan.c, chunk.tokens, device=self.device, seed=plan.seed + index, n_timesteps=plan.flow_steps,
+                self.acoustic, self.fast_decoder if plan.decoder == "fast" else self.decoder, self.hift, plan.spk_embed, plan.c, chunk.tokens, device=self.device, seed=plan.seed + index,
+                n_timesteps=plan.flow_steps,
                 length_scale=plan.length_scale if chunk.length_scale is None else chunk.length_scale, dp_temperature=plan.dp_temperature, dp_pause_temperature=plan.dp_pause_temperature,
-                prosody_temperature=plan.prosody_temperature, prosody_strength=plan.prosody_strength, use_prosody=plan.use_prosody, decoder_dtype=_DTYPES[self.cfg.precision],
+                prosody_temperature=plan.prosody_temperature, prosody_strength=plan.prosody_strength, use_prosody=plan.use_prosody, min_e_nucleus=plan.min_e_nucleus, decoder_dtype=_DTYPES[self.cfg.precision],
                 vocoder_dtype=_DTYPES[self.cfg.vocoder_precision], trim_edges=plan.trim_edges, events=events,
             )  # fmt: skip
         wav = self._level(plan, wav.float().cpu())

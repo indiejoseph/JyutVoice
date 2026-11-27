@@ -830,6 +830,9 @@ class CausalConditionalDecoder(ConditionalDecoder):
         # Inference only (`onnx_infer.load_flow_decoder` turns it on): with an unpadded batch (mask all ones, not streaming) the attention bias is all zeros, so leave it out. The output is the
         # same and attention takes a faster path (measured 1.12-1.20x). Off for training, streaming and the ONNX export, which traces `mask` as an input.
         self.unpadded_attention = False
+        # MeanFlow (few-step) estimator: off by default, so the checkpoint and the CFM path are untouched. `enable_meanflow()` adds the time mixer that fuses the start-time and the
+        # end-time embedding; `forward(..., r=...)` then predicts the average velocity over [t, r]. See `CausalConditionalCFM.forward(meanflow=True)`.
+        self.time_embed_mixer = None
         self.down_blocks = nn.ModuleList([])
         self.mid_blocks = nn.ModuleList([])
         self.up_blocks = nn.ModuleList([])
@@ -917,7 +920,14 @@ class CausalConditionalDecoder(ConditionalDecoder):
         self.final_proj = nn.Conv1d(channels[-1], self.out_channels, 1)
         self.initialize_weights()
 
-    def forward(self, x, mask, mu, t, spks=None, cond=None, streaming=False):
+    def enable_meanflow(self):
+        """Add the MeanFlow time mixer (Linear 2D -> D, no bias: the layout of Chatterbox's `time_embed_mixer.weight`). Its weights come from a MeanFlow checkpoint
+        (`decoder.estimator.time_embed_mixer.weight`); until they are loaded it is randomly initialised. Only `forward(..., r=...)` uses it."""
+        dim = self.time_mlp.linear_2.out_features
+        self.time_embed_mixer = nn.Linear(2 * dim, dim, bias=False).to(self.time_mlp.linear_2.weight.device)
+        return self
+
+    def forward(self, x, mask, mu, t, spks=None, cond=None, streaming=False, r=None):
         """Forward pass of the UNet1DConditional model.
 
         Args:
@@ -926,10 +936,11 @@ class CausalConditionalDecoder(ConditionalDecoder):
             t (_type_): shape (batch_size)
             spks (_type_, optional): shape: (batch_size, condition_channels). Defaults to None.
             cond (_type_, optional): placeholder for future use. Defaults to None.
+            r (_type_, optional): MeanFlow only, shape (batch_size): end time of the interval [t, r]; the output is then the average velocity over it. Needs `enable_meanflow()`.
+                None (the default) is the ordinary instantaneous-velocity estimator.
 
         Raises:
-            ValueError: _description_
-            ValueError: _description_
+            ValueError: `r` given but the time mixer was not enabled.
 
         Returns:
             _type_: _description_
@@ -938,6 +949,11 @@ class CausalConditionalDecoder(ConditionalDecoder):
         skip_mask = self.unpadded_attention and streaming is not True and bool(mask.all())
         t = self.time_embeddings(t).to(t.dtype)
         t = self.time_mlp(t)
+        if r is not None:
+            if self.time_embed_mixer is None:
+                raise ValueError("r (MeanFlow end time) was given but the time mixer is not enabled: call enable_meanflow() and load a MeanFlow checkpoint")
+            r_emb = self.time_mlp(self.time_embeddings(r).to(t.dtype))
+            t = self.time_embed_mixer(torch.cat([t, r_emb], dim=1))
 
         x = pack([x, mu], "b * t")[0]
 

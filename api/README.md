@@ -69,8 +69,9 @@ voice = r.headers["Prompt-Cache-Id"]   # send it instead of the clip next time
 | `stream` | `true`: chunked response, audio is sent as each chunk is synthesised. WAV streaming uses a placeholder-length header (as in the SoulX API). **Default `false`** (SoulX defaults to true). |
 | `seed` | Sampling seed of the durations, ProsodyCFM and the vocoder noise (the flow decoder's own noise is a fixed buffer, as in CosyVoice2); random if omitted. Chunk *i* of the text uses `seed + i`; the same seed, text and clip give the same audio again, and a one-chunk request with `normalize_loudness=false` equals `python infer_onnx.py --seed N` for the same text and clip (checked: bit-identical PCM16 in the image; the default levelling only changes the gain). |
 | `speed` | 0.25–4, 1.0 = the model's own pace (`length_scale = LENGTH_SCALE / speed`). |
-| `flow_steps` | Flow decoder steps, default `FLOW_STEPS` (10). On a CPU the cost is linear in it (5 took 0.6 of the time of 10); only 10 steps were scored for quality. |
-| `prosody`, `normalize_text`, `dp_temperature`, `prosody_temperature`, `prosody_strength` | Switch ProsodyCFM / text normalisation; noise scales of the duration sampler (0.3) and ProsodyCFM (0.5); how much ProsodyCFM detail to keep (0.75, 0 = phone mean). |
+| `decoder` | `cfm` (the 10-step CFM flow decoder) or `fast` (the distilled 1-2 step student, about 3x faster end to end on a CPU; needs `flow_student.pt` / `FLOW_STUDENT`, else `400`). Default `DECODER` (cfm). |
+| `flow_steps` | Flow decoder steps, default `FLOW_STEPS` (10; for `decoder=fast` 1 or 2, default `FAST_FLOW_STEPS`, 2). On a CPU the cost is linear in it (5 took 0.6 of the time of 10); only 10 steps were scored for the `cfm` decoder. |
+| `prosody`, `normalize_text`, `dp_temperature`, `prosody_temperature`, `prosody_strength`, `min_e_nucleus` | Switch ProsodyCFM / text normalisation; noise scales of the duration sampler (0.3) and ProsodyCFM (0.5); how much ProsodyCFM detail to keep (0.75, 0 = phone mean). |
 | `normalize_loudness` | Level the speech to `OUTPUT_LEVEL_DBFS` (-20 dBFS RMS of the speech frames) with **one gain per request**, taken from its first chunk, so streamed chunks keep their level relative to each other; the gain is lowered if a chunk would pass 0.99. Default `NORMALIZE_LOUDNESS` (true). `false`: the vocoder's own level, limited at 0.99 as HiFT does, which swings about 12 dB with the voice and clips for some. |
 | `trim_edges` | Silence the decoder's noise floor in the pad frames before the first and after the last sound of every chunk (default `TRIM_EDGES`, true; `jyutvoice/utils/edge_trim.py`). `false`: the decoder's own output. |
 | `model`, `voice`, `language`, `prompt_text`, and the SoulX sampling fields (`temperature`, `top_k`, ..., `pronunciation_fix`) | Accepted and ignored, so that SoulX/OpenAI clients work unchanged. |
@@ -125,7 +126,7 @@ the CPUs the container may use. The streamed audio is identical to the non-strea
 ## Settings (environment)
 
 `API_KEY`, `REQUIRE_API_KEY`, `CORS_ALLOWED_ORIGINS`, `CORS_ALLOW_CREDENTIALS`, `API_HOST`, `API_PORT`, `ONNX_DIR`, `PRETRAINED_DIR`, `DECODER_CONFIG`, `TORCH_NUM_THREADS`,
-`ONNX_NUM_THREADS`, `FLOW_STEPS`, `LENGTH_SCALE`, `DP_TEMPERATURE`, `DP_PAUSE_TEMPERATURE`, `PROSODY_TEMPERATURE`, `TEXT_NORMALIZE`, `NORMALIZE_LOUDNESS`, `OUTPUT_LEVEL_DBFS`, `TRIM_EDGES`, `MAX_INPUT_CHARS`, `MAX_CHUNK_CHARS`,
+`ONNX_NUM_THREADS`, `FLOW_STEPS`, `DECODER`, `FAST_FLOW_STEPS`, `FLOW_STUDENT`, `LENGTH_SCALE`, `DP_TEMPERATURE`, `DP_PAUSE_TEMPERATURE`, `PROSODY_TEMPERATURE`, `TEXT_NORMALIZE`, `NORMALIZE_LOUDNESS`, `OUTPUT_LEVEL_DBFS`, `TRIM_EDGES`, `MAX_INPUT_CHARS`, `MAX_CHUNK_CHARS`,
 `MAX_PROMPT_BYTES`, `MAX_REQUEST_BYTES`, `PROMPT_MIN_SECONDS`, `PROMPT_MAX_SECONDS`, `PROMPT_AUDIO_ROOT`, `PROMPT_CACHE_SIZE`, `WARMUP`. Defaults are in `api/config.py`;
 `docker/.env.example` lists the ones docker compose passes on. `LENGTH_SCALE` defaults to **1.1** (the English-capable model renders about 10% faster than the teacher at 1.0: median length ratio 0.90, 4.6 against 4.2 syllables/s; at 1.1 it is 0.99); `speed` in a request is relative to it.
 

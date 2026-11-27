@@ -44,7 +44,14 @@ class SpeechRequest(BaseModel):
         "stricter clients. Unlike the SoulX-Podcast API the default is false."
     ))
     seed: Optional[int] = Field(default=None, ge=0, le=2**62, description="Sampling seed (durations, ProsodyCFM, vocoder noise; the flow decoder's noise is fixed). Omitted: random per request. Chunk i uses seed + i.")
-    flow_steps: Optional[int] = Field(default=None, ge=1, le=50, description="Flow decoder steps (default FLOW_STEPS, 10). The cost on a CPU is linear in it; only 10 was scored for quality.")
+    decoder: Optional[Literal["cfm", "fast"]] = Field(default=None, description=(
+        "Which flow decoder renders the mel. `cfm`: the 10-step CFM decoder (the reference quality). `fast`: the distilled 1-2 step decoder, about 3x faster end to end on a CPU "
+        "(measured: same CER, speaker similarity and level; DNSMOS -0.013 at 2 steps, -0.036 at 1 step; nobody heard a difference in a blind test). `fast` is refused (400) on a "
+        "server without its weights (see /health `fast_decoder`). Default: the server's DECODER (cfm)."
+    ))
+    flow_steps: Optional[int] = Field(default=None, ge=1, le=50, description=(
+        "Flow decoder steps (default FLOW_STEPS, 10; for decoder=fast: 1 or 2, default FAST_FLOW_STEPS, 2). The cost on a CPU is linear in it; only 10 was scored for the cfm decoder."
+    ))
     prosody: Optional[bool] = Field(default=None, description="Sample the decoder's input features with ProsodyCFM (default: yes when the exported model has it).")
     normalize_text: Optional[bool] = Field(default=None, description="Read out numbers, dates, money and symbols before synthesis (default TEXT_NORMALIZE, true).")
     normalize_loudness: Optional[bool] = Field(default=None, description=(
@@ -58,6 +65,7 @@ class SpeechRequest(BaseModel):
     dp_temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0, description="Noise scale of the duration sampler for speech tokens (default 0.3).")
     prosody_temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0, description="Noise scale of ProsodyCFM (default 0.5).")
     prosody_strength: Optional[float] = Field(default=None, ge=0.0, le=1.0, description="How much of the ProsodyCFM detail to keep (default 0.75). 0 is the encoder's phone mean (same as prosody=false), 0.3-0.5 keeps the intonation but closer to the phones.")
+    min_e_nucleus: Optional[int] = Field(default=None, ge=0, le=6, description="Default 0 (off). A floor, in frames (20 ms each, before the speed), for the sampled length of the vowel of syllables with `e` before `ng` or `k` (zeng, geng, seng, ceng, leng, zek ...), where the sampler tends to shorten it until it is heard as `i`. 3 or 4 fix most such cases for the real-`e` words (geng, zeng, leng), cost about a frame per such syllable, and make `heng` worse.")
 
     @property
     def output_format(self) -> str:
@@ -96,6 +104,8 @@ class HealthResponse(BaseModel):
     vocoder_precision: str = Field(default="fp32", description="Vocoder precision, as above")
     duration_model: Optional[str] = Field(default=None, description="flow (sampler) or regression")
     prosody: Optional[bool] = Field(default=None, description="Whether the exported model has ProsodyCFM")
+    fast_decoder: bool = Field(default=False, description="Whether the distilled fast decoder is loaded (request field decoder=fast)")
+    decoder: str = Field(default="cfm", description="The decoder a request without `decoder` uses: cfm or fast")
     cached_prompts: int = Field(default=0, description="Voices in the prompt cache")
     version: str = Field(default="1.0.0")
 
