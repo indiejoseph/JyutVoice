@@ -20,12 +20,18 @@ def cleaned(text: str) -> str:
 
 
 def default_jyutping(norm_text: str) -> List[str]:
-    """One syllable per character of cleaned `norm_text` (punctuation marks stand for themselves), built as `g2p()` builds them."""
+    """One syllable per character of cleaned `norm_text` (punctuation marks stand for themselves), built as `g2p()` builds them.
+
+    A few characters have a two-syllable reading in ToJyutping (卅 = `saa1 aa6`). g2p's phone step takes the FIRST syllable of such a token
+    (`parse_jyutping(...)[0]`) and keeps one phone group per character, so that is the syllable this returns: one per character, no spaces inside it.
+    Without this the list would still have one item per character, but joining it with spaces (as `jyutping_with_overrides` does) would give
+    `g2p(jyutping=...)` one token too many and it would raise.
+    """
     words = norm_text.split()
     word_jyutping = [(word, get_jyutping(word)) for word in words]
     if colloquial.COLLOQUIAL_READINGS:
         word_jyutping = list(zip(words, colloquial.apply(words, [j for _, j in word_jyutping])))
-    return [syllable for _, js in word_jyutping for syllable in js]
+    return [syllable.split(" ")[0] for _, js in word_jyutping for syllable in js]
 
 
 def jyutping_with_overrides(text: str, overrides: Optional[Dict[int, str]] = None) -> str:

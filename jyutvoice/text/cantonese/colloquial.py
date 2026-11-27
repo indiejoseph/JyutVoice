@@ -7,7 +7,10 @@ depends on context. This module corrects the cases below. Each fires only when t
  1. TOKENS: word-level readings (HKCanCor, spoken Cantonese with manual Jyutping: >= 80% of >= 10 instances). Not included on purpose: 來 (always loi4;
     the colloquial "come" is written 嚟), context-dependent characters handled by the rules below, lazy-sound annotations, sentence-final particles.
  2. 無: the negator 冇 (mou5) unless it sits in a literary compound/idiom or a word of 3+ characters (names such as 無綫電視).
- 3. 咁 before a punctuation mark or at the end of the text: gam2 (it is the manner/sentence-final 噉; written 咁 by most people).
+ 3. 咁 before a punctuation mark or at the end of the text: gam2 (it is the manner/sentence-final 噉; written 咁 by most people). Also 咁 at the start of a
+    clause before a pronoun or discourse word (咁我哋仲可以返屋企嗎, 咁點好呢, 咁就, 咁係): gam2, the connective "then, in that case" (written 噉 in the
+    zoengjyutgaai text, where it is heard gam2 89% of the time). Before an adjective or 多/大/耐 it stays gam3 (the degree word: 咁大, 咁多), and so does
+    咁 before 唔 (咁唔捨得 is the degree word).
  4. 假 after 放 請 病 年 ... : gaa3 ("holiday"); otherwise gaa2 ("fake").
  5. 正 as "great" (好正, 撚正): zeng3.
  6. 咪: mai5 ("don't") before an imperative continuation (咪傻, 咪話), otherwise mai6 ("then").
@@ -15,6 +18,8 @@ depends on context. This module corrects the cases below. Each fires only when t
  8. CONTEXT_RULES: rules learned from HKCanCor for 下 到 返 樣 重 年 轉 位 使 坐 (previous/next character context, purity >= 90%,
     held-out accuracy of the rule set on HKCanCor utterances: 96.5% -> 97.8% of character positions, 98% of the overrides correct).
  9. 六: luk6 where ToJyutping gives luk1 (it does inside the words 二六 and 四六, so in years such as 二零二六年 and 一九四六年; no other context of 六 differs from luk6).
+ 10. 爭: zaang1 (the spoken verb "compete / quarrel / owe", 爭啲 "nearly") unless it is part of a written word in LITERARY_ZANG (競爭 爭取 戰爭 ...).
+    A character rule, not a word entry: the segmenter glues aspect markers on (爭緊, 爭咗) and sometimes the object before it (人爭).
 """
 import re
 
@@ -23,6 +28,8 @@ COLLOQUIAL_READINGS = True
 TOKENS = {
     "返": ["faan1"], "即刻": ["zik1", "haak1"], "使": ["sai2"], "位": ["wai2"], "轉": ["zyun3"], "聲": ["seng1"],
     "哩啲": ["ni1", "di1"], "今年": ["gam1", "nin2"], "坐": ["co5"], "房": ["fong2"], "袋": ["doi2"], "魚": ["jyu2"], "相": ["soeng2"],
+    # ToJyutping has no entry for these and reads the characters apart (haang4 coeng4, "walk" + "long"); 行長 = bank president (pydips cuts it as a word)
+    "行長": ["hong4", "zoeng2"], "行長們": ["hong4", "zoeng2", "mun4"],
 }
 LITERARY_WU = {
     "無論", "無限", "無窮", "無奈", "無比", "無所", "無數", "無敵", "無辜", "無疑", "無可", "無情", "無形", "無聊", "無恥", "無知",
@@ -33,10 +40,16 @@ LITERARY_WU = {
 LITERARY_PREFIX = set("毫並絕了全別更體")
 COLLOQUIAL_WU_NEXT = set("咁得咗嘢乜話錢事辦問嚟到晒有")
 HOLIDAY_PREV = set("放請病年暑寒休事婚產例補度長短大日")
+CONNECTIVE_NEXT = set("我你佢呢嗰點就仲係")  # a clause-initial 咁 before one of these is the connective "then" (gam2); not 唔 (咁唔捨得: degree)
 GREAT_PREV = set("好幾撚真咁超")
 GREAT_NEXT_BLOCK = set("常式確義在面當")
 IMPERATIVE_NEXT = set("話傻講理郁走動嘈吵再亂驚拎去做玩搞望睇聽急慌")
 DOU2_PREV = set("睇見聽搵揾攞拎買收諗")
+# 爭 stays zang1 only in these written words (HKCanCor: 爭 on its own 33 of 33 zaang1, 爭啲 / 爭在 zaang1; 競爭 爭取 戰爭 zang1)
+LITERARY_ZANG = {
+    "爭取", "競爭", "戰爭", "爭議", "爭論", "紛爭", "爭奪", "爭執", "鬥爭", "抗爭", "爭辯", "爭端", "爭霸", "爭鳴", "爭先", "力爭", "爭光", "爭吵",
+    "爭拗", "相爭", "爭相", "爭雄", "爭權", "爭產", "論爭", "爭勝", "爭持", "爭分", "爭艷", "爭妍", "黨爭", "政爭", "爭奇", "爭戰", "爭氣", "息爭", "爭寵",
+}
 DOU3_NEXT = set("好幾咁半晚夜朝日最勁盡嘔甩累暈到唔想要成晒曬死")
 
 # learned from HKCanCor: (kind, context, corrected reading, reading it corrects); kinds: c3 (prev, char, next), c2r (char, next), c2l (prev, char)
@@ -123,7 +136,7 @@ def apply(words, per_word):
             if len(w) >= 3 and not (w[0] == "無" and w[1] in COLLOQUIAL_WU_NEXT):
                 continue
             flat[i] = "mou5"
-        elif ch == "咁" and cur == "gam3" and n == "#":
+        elif ch == "咁" and cur == "gam3" and (n == "#" or (p == "#" and n in CONNECTIVE_NEXT)):
             flat[i] = "gam2"
         elif ch == "假" and cur == "gaa2" and tok[i] == "假" and p in HOLIDAY_PREV:
             flat[i] = "gaa3"
@@ -135,6 +148,8 @@ def apply(words, per_word):
             flat[i] = "dou6"
         elif ch == "到" and cur == "dou3" and p in DOU2_PREV and n not in DOU3_NEXT:
             flat[i] = "dou2"
+        elif ch == "爭" and cur == "zang1" and p + ch not in LITERARY_ZANG and ch + n not in LITERARY_ZANG:
+            flat[i] = "zaang1"
         elif ch == "六" and cur == "luk1":  # ToJyutping's words 二六 / 四六 (so 二零二六年); 六 is luk6 in every dictionary and in speech
             flat[i] = "luk6"
         else:

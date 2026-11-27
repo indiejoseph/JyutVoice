@@ -96,7 +96,7 @@ def g2p_stack():
     return g2p, cleaned, jyutping_with_overrides
 
 
-TEXTS = ["佢 哋 去 搵 嘢 ， 好 唔 好 ？", "百分之 五十 嘅 銀行 局長 … 即係 返 屋企", "我 喐 咗 少少 。", "專業 講解員 唔 單止 帶領 遊客 ！"]
+TEXTS = ["佢 哋 去 搵 嘢 ， 好 唔 好 ？", "百分之 五十 嘅 銀行 局長 … 即係 返 屋企", "我 喐 咗 少少 。", "專業 講解員 唔 單止 帶領 遊客 ！", "今日 卅 度 ！"]
 
 
 @pytest.mark.parametrize("text", TEXTS)
@@ -131,3 +131,21 @@ def test_bad_overrides_are_refused(g2p_stack):
         jyutping_with_overrides("百分之 五十", {99: "fan6"})
     with pytest.raises(ValueError, match="punctuation"):
         jyutping_with_overrides("好 嘅 ， 唔 好", {2: "fan6"})
+
+
+def test_a_character_ToJyutping_reads_as_two_syllables_still_gets_one_token_like_g2p_does(g2p_stack):
+    """卅 is `saa1 aa6` in ToJyutping. g2p keeps the first syllable (parse_jyutping()[0]) and one phone group per character, so the override string must have one
+    token per character as well, otherwise g2p(jyutping=...) raises 'number of jyutping syllables does not match'."""
+    from jyutvoice.text.cantonese.readings import default_jyutping
+
+    g2p, cleaned, jyutping_with_overrides = g2p_stack
+    text = "三卅四"
+    norm = cleaned(text)
+    default = default_jyutping(norm)
+    assert len(default) == 3 and all(" " not in s for s in default) and default[1] == "saa1"
+    assert len(jyutping_with_overrides(text).split(" ")) == 3
+    assert g2p(norm, jyutping=jyutping_with_overrides(text)) == g2p(norm)
+    fixed = g2p(norm, jyutping=jyutping_with_overrides(text, {2: "sei1"}))  # an override next to the 卅 works and leaves it as g2p reads it
+    base = g2p(norm)
+    assert fixed[2] == base[2] and fixed[0] == base[0] and fixed[1] != base[1]
+    assert jyutping_with_overrides(text, {1: "saa3"}).split(" ")[1] == "saa3"  # and the 卅 itself can be overridden
