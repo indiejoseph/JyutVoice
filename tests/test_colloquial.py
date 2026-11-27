@@ -192,3 +192,84 @@ def test_bank_president_reaches_the_g2p_phones_and_the_switch_turns_it_off(monke
 def test_other_words_with_these_characters_keep_their_readings(word):
     raw = tojyutping([word])
     assert corrected([word]) == raw
+
+
+# 長: zoeng2 = head / elder / to grow, coeng4 = long. ToJyutping reads a title it has no entry for (廠長, 組長 ...) and words such as 長兄 / 長高 / 長得 with
+# coeng4, and when pydips cuts a lone 長 off its neighbour (佢係長女 -> 長 | 女, 小朋友長高咗 -> 長 | 高咗) the neighbour is invisible to it.
+def flat_readings(words):
+    return [j for w in corrected(words) for j in w]
+
+
+@pytest.mark.parametrize("word, expected", [
+    ("廠長", ["cong2", "zoeng2"]), ("艦長", ["laam6", "zoeng2"]), ("組長", ["zou2", "zoeng2"]), ("館長", ["gun2", "zoeng2"]),
+    ("區長", ["keoi1", "zoeng2"]), ("縣長", ["jyun6", "zoeng2"]), ("室長", ["sat1", "zoeng2"]), ("團長", ["tyun4", "zoeng2"]),
+    ("營長", ["jing4", "zoeng2"]), ("連長", ["lin4", "zoeng2"]), ("軍長", ["gwan1", "zoeng2"]), ("鎮長", ["zan3", "zoeng2"]),
+    ("鄉長", ["hoeng1", "zoeng2"]), ("庭長", ["ting4", "zoeng2"]), ("台長", ["toi4", "zoeng2"]), ("艇長", ["teng5", "zoeng2"]),
+    ("族長", ["zuk6", "zoeng2"]), ("園長", ["jyun4", "zoeng2"]), ("副組長", ["fu3", "zou2", "zoeng2"]), ("組長們", ["zou2", "zoeng2", "mun4"]),
+])
+def test_a_title_ending_in_chief_is_zoeng2(word, expected):
+    assert flat_readings([word]) == expected
+
+
+def test_farm_head_is_coeng4_zoeng2():
+    assert flat_readings(["場長"]) == ["coeng4", "zoeng2"]
+
+
+@pytest.mark.parametrize("word, expected", [
+    ("長兄", ["zoeng2", "hing1"]), ("長高", ["zoeng2", "gou1"]), ("長得", ["zoeng2", "dak1"]), ("長滿", ["zoeng2", "mun5"]),
+])
+def test_words_ToJyutping_reads_with_coeng4_but_are_zoeng2(word, expected):
+    assert flat_readings([word]) == expected
+
+
+@pytest.mark.parametrize("words, nth", [
+    (["佢", "係", "長", "女"], 2), (["長", "官"], 0), (["我哋", "嘅", "長", "老"], 3), (["長", "子"], 0), (["長", "孫"], 0), (["長", "輩"], 0),
+    (["長", "者"], 0), (["長", "幼", "有", "序"], 0), (["長", "進"], 0), (["小朋友", "長", "高咗"], 3), (["小朋友", "長", "大"], 3), (["長", "出", "嚟"], 0),
+    (["長", "滿", "青苔"], 0), (["長", "兄"], 0),
+])
+def test_a_lone_chief_or_grow_character_before_these_is_zoeng2(words, nth):
+    """`nth` = the index of the 長 among the characters. The character the segmenter cut off: the next word's first character decides (`^長[官子老女孫輩者幼進高大出滿兄]`)."""
+    assert flat_readings(words)[nth] == "zoeng2"
+
+
+@pytest.mark.parametrize("word, expected", [
+    ("長短", ["coeng4", "dyun2"]), ("長洲", ["coeng4", "zau1"]), ("長途", ["coeng4", "tou4"]), ("長期", ["coeng4", "kei4"]), ("長遠", ["coeng4", "jyun5"]),
+    ("長城", ["coeng4", "sing4"]), ("長沙", ["coeng4", "saa1"]), ("長江", ["coeng4", "gong1"]), ("長髮", ["coeng4", "faat3"]), ("長壽", ["coeng4", "sau6"]),
+    ("長處", ["coeng4", "cyu3"]), ("長度", ["coeng4", "dou6"]), ("長凳", ["coeng4", "dang3"]),
+    ("擅長", ["sin6", "coeng4"]), ("特長", ["dak6", "coeng4"]), ("專長", ["zyun1", "coeng4"]), ("漫長", ["maan6", "coeng4"]), ("悠長", ["jau4", "coeng4"]),
+    ("加長", ["gaa1", "coeng4"]), ("延長", ["jin4", "coeng4"]), ("身長", ["san1", "coeng4"]), ("最長", ["zeoi3", "coeng4"]), ("好長", ["hou2", "coeng4"]),
+])
+def test_long_words_keep_coeng4(word, expected):
+    assert flat_readings([word]) == expected
+
+
+@pytest.mark.parametrize("words", [["長", "短"], ["長", "洲"], ["長", "途", "車"], ["佢條", "頭髮", "好", "長"], ["又", "長", "又", "大"], ["長", "期"], ["市場", "長", "期"]])
+def test_a_lone_long_character_before_a_long_word_or_at_the_end_stays_coeng4(words):
+    assert "coeng4" in flat_readings(words) and "zoeng2" not in flat_readings(words)
+
+
+@pytest.mark.parametrize("word", ["校長", "市長", "局長", "署長", "部長", "院長", "董事長", "機長", "船長", "站長", "班長", "科長", "村長", "省長", "州長", "會長", "成長", "增長"])
+def test_titles_ToJyutping_already_reads_right_keep_zoeng2(word):
+    assert flat_readings([word])[-1] == "zoeng2" and corrected([word]) == tojyutping([word])
+
+
+def test_the_chief_rule_never_looks_across_the_end_of_the_word():
+    """校長 | 官邸 and 市場 | 長期 are words of their own: the 長 of 長期 does not become a chief because 場 stands before it."""
+    assert flat_readings(["校長", "官邸"])[:2] == ["haau6", "zoeng2"]
+    assert flat_readings(["市場", "長期"])[2:] == ["coeng4", "kei4"]
+
+
+@pytest.mark.parametrize("reading", ["zoeng2", "zoeng6", "coeng4x"])
+def test_the_chief_rule_fires_only_on_the_reading_it_corrects(reading):
+    out = colloquial.apply(["廠長"], [["cong2", reading]])
+    assert out == [["cong2", reading]]
+
+
+def test_chief_reaches_the_g2p_tone_and_the_switch_turns_it_off(monkeypatch):
+    from jyutvoice.text.cantonese import g2p as yue
+
+    monkeypatch.setattr(colloquial, "COLLOQUIAL_READINGS", False)
+    off = yue.g2p("佢 係 長 女", padding=False)
+    monkeypatch.setattr(colloquial, "COLLOQUIAL_READINGS", True)
+    on = yue.g2p("佢 係 長 女", padding=False)
+    assert off != on and off[1][5:9] != on[1][5:9]

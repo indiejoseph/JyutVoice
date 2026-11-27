@@ -20,6 +20,11 @@ depends on context. This module corrects the cases below. Each fires only when t
  9. 六: luk6 where ToJyutping gives luk1 (it does inside the words 二六 and 四六, so in years such as 二零二六年 and 一九四六年; no other context of 六 differs from luk6).
  10. 爭: zaang1 (the spoken verb "compete / quarrel / owe", 爭啲 "nearly") unless it is part of a written word in LITERARY_ZANG (競爭 爭取 戰爭 ...).
     A character rule, not a word entry: the segmenter glues aspect markers on (爭緊, 爭咗) and sometimes the object before it (人爭).
+11. 長 = "head, elder, to grow" (zoeng2) against "long" (coeng4). ToJyutping reads titles it has no entry for (廠長 組長 館長 縣長 團長 ...) and the words 長兄
+    長高 長得 長滿 with coeng4, and a 長 that pydips cut off its neighbour (佢係長女 -> 長 | 女, 小朋友長高咗 -> 長 | 高咗) has no context at all. Three rules: (a) a
+    word whose 長 stands after a unit in TITLE_UNITS and ends the word (or is followed only by 們): zoeng2; (b) a lone 長 word before one of ZOENG2_NEXT
+    (`^長[官子老女孫輩者幼進高大出滿兄]`): zoeng2; (c) the word entries in TOKENS. The true "long" words (長短 長洲 長途 長期 擅長 最長 好長 ...) are not touched, and neither
+    are titles ToJyutping already reads zoeng2 (校長 市長 局長 ...): each rule fires only on the coeng4 it was written to correct.
 """
 import re
 
@@ -30,7 +35,13 @@ TOKENS = {
     "哩啲": ["ni1", "di1"], "今年": ["gam1", "nin2"], "坐": ["co5"], "房": ["fong2"], "袋": ["doi2"], "魚": ["jyu2"], "相": ["soeng2"],
     # ToJyutping has no entry for these and reads the characters apart (haang4 coeng4, "walk" + "long"); 行長 = bank president (pydips cuts it as a word)
     "行長": ["hong4", "zoeng2"], "行長們": ["hong4", "zoeng2", "mun4"],
+    # 長 = head / to grow (zoeng2), read coeng4 by ToJyutping
+    "長兄": ["zoeng2", "hing1"], "長高": ["zoeng2", "gou1"], "長得": ["zoeng2", "dak1"], "長滿": ["zoeng2", "mun5"], "場長": ["coeng4", "zoeng2"],
 }
+# 長 as "head": the unit before it in a title (廠長 艦長 組長 館長 區長 縣長 室長 團長 營長 連長 旅長 軍長 鎮長 鄉長 庭長 台長 臺長 艇長 族長 園長) ...
+TITLE_UNITS = set("廠艦組館區縣室團營連旅軍鎮鄉庭台臺艇族園")
+# ... and the characters a lone 長 (cut off by the segmenter) is "head / elder / to grow" before: 長官 長子 長老 長女 長孫 長輩 長者 長幼 長進 長高 長大 長出 長滿 長兄
+ZOENG2_NEXT = set("官子老女孫輩者幼進高大出滿兄")
 LITERARY_WU = {
     "無論", "無限", "無窮", "無奈", "無比", "無所", "無數", "無敵", "無辜", "無疑", "無可", "無情", "無形", "無聊", "無恥", "無知",
     "無端", "無謂", "無效", "無關", "無非", "無法", "無緣", "無需", "無故", "無私", "無暇", "無視", "無盡", "無名", "無畏", "無妨",
@@ -123,6 +134,7 @@ def apply(words, per_word):
             out[k] = list(TOKENS[w])
     chars, flat = list("".join(words)), [x for o in out for x in o]
     tok = [w for w in words for _ in w]  # the segmented word each character belongs to
+    off = [k for w in words for k in range(len(w))]  # the position of each character in its word
     default = [x for j in per_word for x in j]
     for i, ch in enumerate(chars):
         if flat[i] != default[i]:  # already changed by the word lexicon
@@ -150,6 +162,11 @@ def apply(words, per_word):
             flat[i] = "dou2"
         elif ch == "爭" and cur == "zang1" and p + ch not in LITERARY_ZANG and ch + n not in LITERARY_ZANG:
             flat[i] = "zaang1"
+        elif ch == "長" and cur == "coeng4" and (
+            (tok[i] == "長" and n in ZOENG2_NEXT)  # 長 | 女: cut off by the segmenter
+            or (off[i] >= 1 and tok[i][off[i] - 1] in TITLE_UNITS and tok[i][off[i] + 1:] in ("", "們"))  # 廠長, 副組長, 組長們
+        ):
+            flat[i] = "zoeng2"
         elif ch == "六" and cur == "luk1":  # ToJyutping's words 二六 / 四六 (so 二零二六年); 六 is luk6 in every dictionary and in speech
             flat[i] = "luk6"
         else:
