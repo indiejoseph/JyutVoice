@@ -49,7 +49,7 @@ def main():
     if a.dataset_path:
         dm.hparams.dataset_path = [os.path.expanduser(p) for p in a.dataset_path]
     dm.setup()
-    out = {"train": [], "valid": [], "meta": {"config": a.config, "ckpt": a.ckpt, "pause_bonus": float(getattr(tts, "pause_bonus", 0.0))}}
+    out = {"train": [], "valid": [], "meta": {"config": a.config, "ckpt": a.ckpt, "pause_bonus": float(getattr(tts, "pause_bonus", 0.0)), "exclude_ids": dm.hparams.get("exclude_ids"), "spk_override": dm.hparams.get("spk_override")}}
     t0 = time.time()
     for split, ds in (("train", dm.trainset), ("valid", dm.validset)):
         n = min(len(ds), a.max_rows) if a.max_rows else len(ds)

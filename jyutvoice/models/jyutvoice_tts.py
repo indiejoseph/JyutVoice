@@ -13,7 +13,7 @@ from jyutvoice.utils.mask import make_pad_mask
 import jyutvoice.utils.monotonic_align as monotonic_align
 from jyutvoice.models.baselightningmodule import BaseLightningClass
 from jyutvoice.models.duration_predictor import DurationPredictor, duration_loss
-from jyutvoice.models.flow_duration_predictor import FlowDurationPredictor
+from jyutvoice.models.flow_duration_predictor import FlowDurationPredictor, clause_position
 from jyutvoice.models.prosody_cfm import ProsodyCFM, mark_features
 from jyutvoice.models.slp import (
     SpeechLengthPredictor,
@@ -94,6 +94,19 @@ class JyutVoiceTTS(BaseLightningClass):
             total_length = total_length.unsqueeze(-1)
         return total_length
 
+    def _dp_phase1_inputs(self, pause_mask, x_mask):
+        """pause_mask / clause_pos for a duration sampler built with the Phase 1 inputs (docs/phase1-coupled-delivery.md 2b); {} for set C / D models."""
+        dp = self.dp
+        if pause_mask is None or not isinstance(dp, FlowDurationPredictor):
+            return {}
+        pm = pause_mask.to(x_mask.device).bool()
+        kw = {}
+        if dp.pause_emb is not None or dp.latent_dim > 0:
+            kw["pause_mask"] = pm
+        if dp.clause_proj is not None:
+            kw["clause_pos"] = clause_position(pm, x_mask)
+        return kw
+
     @torch.inference_mode()
     def synthesise(
         self,
@@ -118,6 +131,12 @@ class JyutVoiceTTS(BaseLightningClass):
         use_prosody=True,
         prosody_strength=0.75,
         prosody_kwargs=None,
+        decoder_spk_embed=None,
+        encoder_spk_embed=None,
+        dp_spk_embed=None,
+        prosody_spk_embed=None,
+        dp_z=None,
+        dp_z_temperature=1.0,
     ):
         """
         Generates mel-spectrogram from text. Returns:
@@ -180,7 +199,13 @@ class JyutVoiceTTS(BaseLightningClass):
 
         # Project speaker embedding for FM conditioning
         spk_embed = F.normalize(spk_embed, dim=1)
-        c = self.spk_embed_affine_layer(spk_embed)
+        # `decoder_spk_embed` (optional): a different x-vector for the frozen flow decoder only (timbre), while `spk_embed` drives the encoder, duration
+        # sampler and ProsodyCFM. None = the same vector everywhere (normal synthesis). `encoder_spk_embed`, `dp_spk_embed`, `prosody_spk_embed` do the
+        # same for one trained stage each (scripts/probe_decoupling.py: which stage carries a reference clip's delivery).
+        c = self.spk_embed_affine_layer(spk_embed if decoder_spk_embed is None else F.normalize(decoder_spk_embed, dim=1))
+        g_enc = spk_embed if encoder_spk_embed is None else F.normalize(encoder_spk_embed, dim=1)
+        g_dp = spk_embed if dp_spk_embed is None else F.normalize(dp_spk_embed, dim=1)
+        g_pro = spk_embed if prosody_spk_embed is None else F.normalize(prosody_spk_embed, dim=1)
 
         # Get encoder_outputs `mu_x` and log-scaled token durations `logw`
         if bert is None and getattr(self.encoder, "bert_dim", 0) > 0:
@@ -189,7 +214,7 @@ class JyutVoiceTTS(BaseLightningClass):
                 stacklevel=2,
             )
         x_enc, mu_x, x_mask = self.encoder(
-            x, x_lengths, lang, tone, word_pos, syllable_pos, spk_embed, **({} if bert is None else {"bert": bert})
+            x, x_lengths, lang, tone, word_pos, syllable_pos, g_enc, **({} if bert is None else {"bert": bert})
         )  # x_enc = [B, n_feats, T_text], mu_x = [1, n_mel, T_text], x_mask = [1, 1, T_text]
 
         slp_inputs = dict(
@@ -197,7 +222,7 @@ class JyutVoiceTTS(BaseLightningClass):
             tone=tone,
             word_pos=word_pos,
             syllable_pos=syllable_pos,
-            spk_embed=spk_embed,
+            spk_embed=g_dp,  # the total-length predictor is part of the duration stage
         )
 
         # Handle duration prediction
@@ -230,7 +255,10 @@ class JyutVoiceTTS(BaseLightningClass):
                     if dp_pause_mask is not None:
                         temp = torch.where(dp_pause_mask.to(x_mask.device).bool().unsqueeze(1), torch.full_like(x_mask, float(t_pause)), temp)
                     dp_kw["temperature"] = temp
-                logw = self.dp(x_enc, x_mask, bert=bert, g=spk_embed, **dp_kw)
+                dp_kw.update(self._dp_phase1_inputs(dp_pause_mask, x_mask))
+                if self.dp.latent_dim > 0:
+                    dp_kw.update(z=dp_z, z_temperature=dp_z_temperature)  # dp_z (B, latent_dim): pace / pause latent; None = drawn from the text prior
+                logw = self.dp(x_enc, x_mask, bert=bert, g=g_dp, **dp_kw)
             else:
                 logw = self.dp(x_enc, x_mask)  # B, 1, T_text
             w = torch.exp(logw) * x_mask  # B, 1, T_text
@@ -279,7 +307,7 @@ class JyutVoiceTTS(BaseLightningClass):
                 h_text_y=h_text_y,
                 attn=attn,
                 y_mask=y_mask,
-                g=spk_embed,
+                g=g_pro,
                 **mark_kwargs,
                 **(prosody_kwargs or {}),
             )
@@ -436,6 +464,7 @@ class JyutVoiceTTS(BaseLightningClass):
                 bert=bert,
                 g=spk_embed,
                 token_weight=dur_weight,
+                **self._dp_phase1_inputs(pause_mask, x_mask),
             )
         else:
             logw = self.dp(x, x_mask)

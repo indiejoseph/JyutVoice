@@ -160,6 +160,103 @@ Question: **can the text encoder learn to produce an event from a tag token?** (
   start, after a comma and at the end, several speakers; the speech and the sound are now rendered in separate chunks, so the seams are what is judged); sigh / cough / cry / breath sources; `<breath>` is a sigh in
   the Emilia-NV audio; the text encoder's own tag symbols (ids 97-101, the pilot) stay in `symbols.py` for training but the deployed route does not use them.
 
+### 6.3 Tags in the dataset (`final_v24`, 2026-11-18)
+
+Goal: a table for the 1,126,266 clips of `final_v24` that carries the control tags detected from the **audio**, next to the text. The shards and the text are untouched; the table is a manifest with extra columns
+(same convention as the `jyutping` and `vocal_bursts` tables). Scripts are in `tmp/genkai_tags/` (local scratch, not committed); the table is `final_clean_5-25s_v24_tags.parquet` (1,126,266 rows, 54 columns, 508 MB).
+
+- **Three texts per clip, kept side by side:** `text_v13` = the label before any correction (v14-v24 changed 36.5% of the clips, 410,756 rows differ), `text` = the corrected label (the current `final_v24`
+  text, unchanged), `text_tagged` = `text` with `<laugh>` inserted (equal to `text` when no tag was placed; removing `<laugh>` gives `text` exactly, asserted by the builder). `text_orig` is the source segment's text
+  (not the same as `text_v13`: it differs from it in 124,695 rows) and is also kept.
+- **Measured controls (deterministic, all clips, 0 errors):** speech length, number / total / longest / share of internal pauses (>= 0.15 s inactive runs; active = within 35 dB of the clip's loudest frame) with their
+  start / duration lists, pace and articulation rate (heard syllables per second; the syllable count comes from the heard Jyutping, the rest from the audio), pitch median / range / spread / slope (WORLD, 5 ms), voiced
+  share, mean / range energy, peak, and six global quintile bins (`pace_bin`, `f0_bin`, `f0range_bin`, `energy_bin`, `dyn_bin`, `pause_bin`). Medians: 4.42 syl/s, 140 Hz. The bins mix speakers (no speaker ids exist).
+  **The low voiced share is not a whisper detector** (a high-pitched normal voice lands there), so there is no whisper tag.
+- **Event tag: `<laugh>` only.** Two independent detectors have to agree (the "strong" tier): SenseVoiceSmall (Laughter token, or HAPPY on a laugh-like located span) **and** the Speech Event Detector (laugh >= 0.5
+  on the span +-0.2 s). Candidate spans come from the 2026-11-12 vocal-burst locator (48,592 spans in 40,192 clips). Result: 2,407 laugh spans in 2,341 clips (`n_tags` 0: 1,123,925 clips, 1: 2,279, 2: 58, 3: 4).
+  Single-detector spans (weak tier, 3,735 laughs) are not tagged. The locator misses most laughs: in 12,000 random clips without a located span the Speech Event Detector alone fires on 2.9%, about 31.6k clips
+  in the whole set, so the tag is high-precision and low-recall by design (the user's rule: both detectors agree, only tag types with a high AUC).
+- **Detector AUC on the 117 ear-rated spans** (heard: 64 fillers, 29 laughs, 10 breaths, 7 sighs, 7 none): Speech Event Detector laugh 0.96, breath/sigh 0.91; Whisper-AT small laugh 0.99 (clip level, tiny absolute
+  values, ranking only). Cough, throat clear and cry could not be tested (none were heard in 112 spans) and are not tagged.
+- **Blind audit (2026-11-18, 100 clips shuffled, 98 answered):** strong laugh **39 of 39 heard as laughs** (Wilson 95% lower bound 0.91, bar 0.90: pass); the weak-laugh control was 2 of 10 (7 fillers), so excluding
+  the weak tier is right. Strong breath/sigh (AST gasp/sigh AND Speech Event Detector breath/sigh) **failed: 19 of 39** (lower bound 0.34; 15 fillers, 4 laughs, 1 cry); the breath score does not separate real
+  breaths from breathy fillers. **The breath / sigh tag is dropped.** A sigh-only rule was then pre-registered (located label Wistful/Contented Sigh AND Speech Event Detector sigh >= 0.5; 157 fresh spans; 80 sampled blind, 10 controls; hit = heard sigh only; bar = Wilson lower bound >= 0.90) and **failed too: 49 of 80 heard as sigh** (61%, lower bound 0.50; 7 breath, 17 filler, 6 laugh, 1 word; sigh + breath 56 of 80). No score threshold rescues it on those items (SED sigh >= 0.9: 16 of 23). The two controls were 1 of 5 each. No `<sigh>` tag; the rule is not tuned on the audited items.
+- **Where the tag goes in the text:** the heard syllables of the 2,341 clips were timed with the run22 CTC recogniser (CPU, 40 ms frames), aligned to the text characters, and the tag is put after the punctuation of
+  the pause it falls in (1,664 of 2,404 placed tags), or before / after a syllable when the laugh is over speech (740). A clip is placed only if >= 80% of its Han characters align: 2,404 of 2,407 tags placed, 3 not
+  (they stay in `tags` with `placed` false). Known cosmetic limit: 59 tags sit inside a written run of 哈 (the transcript wrote the laugh as 哈哈哈), and some over-speech tags land mid-word. The exact time is in
+  `tags` (`start_s`, `end_s` in speech seconds, `text_offset`, `placed`, `in_pause`, the detector scores), so a consumer can re-place it.
+- **Licence note:** the Speech Event Detector weights are CC BY-NC-SA; it was used here for **labelling only** (a cross-check). Nothing is trained on its weights, and they are not shipped with the data.
+- **Not done:** `<breath>` / `<sigh>` (both rules failed a blind audit), cough / throat / cry (never heard), whisper, a full-dataset laugh search (recall), fillers (they stay in the text as written).
+
+### 6.4 Frozen network, only the tag token trained (idea of 2026-11-26): the mean-path bound, before any training
+
+The idea (the maintainer's): freeze the encoder / sampler / ProsodyCFM / decoder, train only the tag token(s) against real control audio, and let a seed (the noise) decide which kind of laugh or throat clear comes out, instead of the
+library lookup. Nothing was trained. The cheapest decisive check is the best case for ANY token that reaches the decoder through the encoder mean (frozen or trained, so also the failed pilot of 6.1): a token gives each of its K
+segments one constant feature vector, so the best it can do is the per-segment mean of a real event. `tmp/tagfrozen/oracle_bound.py` takes the real library events (`tmp/tagpilot/library_v1`: laugh 168, throat 5), replaces each by its
+K-piece constant version (K = 12, 6, 3, 1; equal segments) and renders it through the deployed route (events feature: same host sentence, voice and seed, D-labels at 1.15, one gain per clip pair from the no-event control, in-process in a throwaway CPU
+container, `run.sh`). 24 laughs + 5 throat clears, 174 clips. Measured on the rendered event span (`analyze.py`, median over events; real = 0 dB reference):
+
+| variant | laugh level vs real | laugh envelope variation (std/mean of the 10 ms RMS) | throat level vs host speech | throat envelope variation |
+|---|---|---|---|---|
+| real event | 0.0 dB (real = reference) | 0.98 | -1.6 dB | 1.05 |
+| K = 12 pieces | -0.9 dB | 0.83 | -2.0 dB | 1.09 |
+| K = 6 | -2.1 dB | 0.66 | -2.9 dB | 0.90 |
+| K = 3 | -4.2 dB | 0.59 | -9.1 dB | 0.78 |
+| K = 1 (one token over the whole event) | -6.2 dB | 0.38 | -19.0 dB | 0.33 |
+
+Mean absolute feature error against the real event (mean |feature| of the real events 0.379): K=12 0.099, K=6 0.166, K=3 0.219, K=1 0.262. A single token expanded over the event (the pilot's design, K=1) therefore loses 6 dB and
+60% of the envelope variation for a laugh, and a throat clear drops to -19 dB (almost silent); about 6 tokens or more are needed to keep most of the structure. This is an optimistic bound: it is the per-event oracle, a
+token shared by all events gives the average event (worse), and the frozen encoder can reach only part of the feature space. **Whether the K-piece versions still sound like the event is the ear's call**: the automatic judges do not
+work on decoder renders (SenseVoice's Laughter token was not set even for the real inserted laughs in the first 3 short events I tried, as AST in section 2): blind page `tmp/tagfrozen/pub` (8 items, 36 clips, real / K=12 / 6 / 3 / 1 shuffled,
+key `ear_key.json` outside pub/).
+
+**Ear verdict (maintainer, 2026-11-26; decoded with `tmp/tagfrozen/decode_ear.py`, answers `ear_answers.json`).** Per clip "the event" or "a sound, not that event" (the other two options, speech-like and nothing, were never used):
+
+| variant | laughs heard as the event (6 events) | throat clears heard as the event (2 events) |
+|---|---|---|
+| real event through the events route | 5 | 2 |
+| K = 12 | 4 | - |
+| K = 6 | 3 | 2 |
+| K = 3 | 2 | - |
+| K = 1 (one token over the event) | **0** | **0** |
+
+By frames per piece (event length / K): up to about 7 frames (140 ms) per piece 11 of 16 clips still the event; 8 frames or more per piece **0 of 12** (K=1: 17-40 frames per piece, all "a sound"). Short laughs (17, 20 frames)
+survive even K=3; the 32-frame laugh survives K=6, not K=3; the 40-frame laugh survives K=12 only (3 frames per piece). Exceptions that are not about K: laugh_0128 (24 frames, yue-high-2) is the event only as the real
+clip; laugh_0048 (29 frames, actor_b) is "a sound" even as the real clip (the decoder route itself loses it for this voice/host, as in the earlier 13/15 of page 5). n = 6 laughs and 2 throat clears, one listener, no repeat.
+
+Reading: **the one-token design is ruled out by the ear, 0 of 8, before any training** (that is also the 6.1 pilot's failure, now explained). A token sequence works only at about one token per 100-140 ms of event, which for these
+events means 3 (short laugh) to 6 (40-frame laugh, 28-frame throat clear) soft tokens, so "the tag token" has to become a short learned sequence whose length follows the event, i.e. a latent event code with its own length
+predictor, not a vocabulary token. Not tested: whether the frozen encoder can reach those per-piece features at all (the oracle writes the features directly). Why a seed cannot yet pick "the kind": the variants come from the data, and
+the data is thin: the 168 library laughs are 145 from one channel (暴走的陳老C), the throat clears are 5. A seed-to-tokens generator trained through the frozen network could interpolate between those, not add kinds the data lacks.
+**Maintainer's objection (2026-11-26): a tag token is far outside what the duration model and the encoder ever saw, and tags are rare in the data, so a trained token would still struggle.** Measured on the MCE stage-3 cache (`tmp/head/cache_mce.pt`, 10,633 train rows, 1.93M tokens, MAS durations, 20 ms frames; not the full training set): a token's median span is 2 frames, 1.26% of tokens span >= 15 frames, 0.52% >= 25, 0.16% >= 40. The long spans are all silence-like tokens: the blank `_` (16,391 of them >= 15 frames) and the comma (3,635 of 19,377, p90 22 frames, max 249); no content-bearing token is ever that long. A library laugh spans 15-51 frames (median 25), so the duration sampler has a pause-like route for a long span but no precedent for a long span that carries sound. Rarity: 1,648 placed laugh tags in 1,127,279 clips (0.15%), throat clears 0 in the dataset (5 in the library), so any tag row is a vanishing share of the training tokens; the 6.1 pilot already oversampled (2,400 spliced rows, about 600 per tag) and still failed, which cannot separate imbalance from the K=1 bound above. Both obstacles point the same way: the event should not be produced inside the speech network. Alternative that removes both (proposed, not built): a small separate event generator (seed -> event frames, its own length), trained on event frames only, inserted by the existing `insert_events` route; it needs no duration-sampler change and no speech/event balance, the limit that stays is the variety in the event data (145 of 168 laughs from one channel, 5 throat clears).
+
+Proposed next step (not started, needs the maintainer's go): fit K = ceil(frames / 5) soft token embeddings per event through the frozen encoder (frozen durations, MSE to the real event's mean-path features; small, a few hundred
+gradient steps x 24 events) to see whether the frozen encoder reaches the K-piece oracle; if the fitted features reach close to the oracle error (K=6 0.166), render and ear-check; if not, the library stays.
+
+### 6.5 Widening the laugh library from the dataset's own laughs (2026-11-26, step 1 of the maintainer's go)
+
+Question: is the 168-laugh library (145 from 暴走的陳老C) the weak point, and can the 1,648 rule-C laughs of the dataset (section 6.3) widen it without any model? Data: the v24 tags table (`tmp/genkai_tags/fetch/final_clean_5-25s_v24_tags.parquet`; rule C = placed, SED laugh >= 0.95, reproduces 1,648 tags in 1,616 clips); time base is the clip's own seconds (checked: the 8 events I compared that are in both lists have identical spans). Source from the clip id (`tmp/bert_ppl/srcmeta.py`).
+
+| | library_v1 | rule-C laughs of the dataset |
+|---|---|---|
+| events | 168 laughs (166 source clips) | 1,648 in 1,616 clips (112 are the same clip and span as a library event) |
+| sources | 7 story channels, 145 from 暴走的陳老C (86%) | 1,311 RTHK podcasts: 26 programmes, 970 episodes, top programme 31.7%, effective number of programmes 7.2; 337 YouTube: 15 channels, 暴走的陳老C 206 (61%) |
+| in a pause (not over speech) | not required | 1,167 of 1,648 |
+| span length (s) | median about 0.5 (span +- 0.1 s) | median 0.34, p75 0.46 |
+
+No speaker id exists in the data, so speakers are not counted (programme / episode / channel are the proxy). Candidate rule mirroring the library's (not already in the library, lead-in start >= 0.5 s, sits in a pause with gap >= 0.5 s, span >= 0.2 s, SenseVoice event `Laughter`):
+**392 new events in 391 clips**: 354 from 21 RTHK programmes (about 300 episodes; top programme 38%, effective number 5.4), 33 ds3, 5 ds2; without the SenseVoice condition the pool is 702. Funnel: 1,648 -> not in library 1,536 -> lead-in 1,325 -> in a pause 1,011 -> gap >= 0.5 s 818 -> span >= 0.2 s 702 -> SenseVoice Laughter 392.
+
+Ear check (not a pre-registered audit; a go/no-go screen): `tmp/tagfrozen/lib2/`: `pick.py` (one new laugh per programme / channel, round robin, seed 20261126: 30 picked, 2 no longer exist in `final_v32`, so 28), clips read from Genkai `diar_run/final_v32` (`diar_run/lib2_sample/`, 1.5 MB), frames built as the library's (whole clip -> speech tokenizer -> flow encoder on CPU, span +- 0.1 s: `build_frames.py`, 45 s), rendered through the deployed events route in a throwaway container (`render_lib2.py`, D-labels at 1.15, host sentences and voices rotating, levelled -20 dB), plus 6 old library laughs as controls (3 from other channels, 3 from 陳老C). Blind page `pub/` (34 clips, key `ear_key.json` outside pub/) on :8838: each clip rated "a laugh, clean" / "a laugh, but speech or noise is mixed in" / "not a laugh".
+
+**Ear verdict (maintainer, 2026-11-26, `lib2/decode.py`, answers `lib2/ear_answers.json`):** old controls **6 of 6 clean**; new laughs **16 clean, 10 mixed, 1 not a laugh, 1 skipped** = 16 of 27 clean (59%, Wilson 95% 0.41-0.75); 26 of 27 are laughs. By source: RTHK 11 of 18 clean, YouTube 5 of 9; by render voice: actor_b 7 of 8 clean, yue-low-2 5 of 10, yue-high-2 4 of 9 (hint of a voice x event effect, the old controls were clean in all three voices; n too small to tell from chance). So the section-6.3 detectors + pause rule do find laughs (26/27) but do NOT guarantee a clean, isolated one the way the story-channel library is; adding all 392 would put about 40% mixed events into the library. Ear-free look at the 26 rated clips (post hoc, in-sample, many features tried, so treat as leads, not rules; `lib2/frame_knn.py`, `lib2/analyze_mixed.py`): AUC mixed vs clean = level at the crop edges relative to the crop (`edge_db`: quiet edges = isolated laugh) 0.78, distance of the event's flow-encoder frames to the nearest library-laugh frame 0.79, crop length 0.68, flatness 0.64, voiced share 0.60, SenseVoice text with non-laugh characters 0.58 (3 of the 10 mixed have a speech word in the crop: 系, 咁, 哦哈). `edge_db` < -8 dB keeps 8 of 16 clean and 2 of 10 mixed: not enough for a gate. Nothing added to the library. Decision rule: if the new clips are heard as clean laughs about as often as the old controls, extract all 392 (a bulk Genkai read, about 380 row groups) and rebuild the library at about 560 events (the 702 pool next); if not, find which filter condition fails.
+
+### 6.6 Laugh intensity: chuckle / giggle vs big laugh (maintainer's report 2026-11-26)
+
+Report: the laugh sounds unnatural when the sentence is about a chuckle or a giggle, not a big laugh. The library picks a laugh at random (`EventLibrary.pick`), so size never follows the text. Measured on the original audio of the 168 library laughs (`tmp/tagfrozen/intensity/analyze.py` -> `feats.json`; CPU; ear-free, so descriptive, not a validated chuckle detector):
+span median 0.31 s (p10 0.14, p90 0.52); bursts (peaks of the 10 ms envelope) 0: 12, 1: 68, 2: 58, 3: 23, 4+: 7; level of the span against the clip's speech level median -5.5 dB (p10 -8.9, p90 -1.1, min -13.1); voiced share median 0. A crude size split (short < 0.3 s with at most 2 bursts = small 77, long >= 0.6 s or >= 4 bursts = big 12, rest 79) says the library is mostly SHORT laughs, so "too big" is probably not the length: the likelier gaps are level and character. The AudioSet sub-classes (Giggle, Snicker, Chuckle, Belly laugh) score at most 0.03-0.06 on average, so AST cannot label size here (as it could not flag the laughs at all, section 6.4).
+Two measured leads: (1) the quietest library laugh is only 13 dB under speech and the p10 9 dB, so there is probably no soft chuckle at all (a real one is breathy and quiet); rule C's high detector bar (SED >= 0.95) would also favour clear laughs over soft ones, so the dataset-derived candidates (6.5) will skew the same way; (2) the RENDERED laugh sits at 0.0 dB (median; range -11.9 to +4.2, n = 24, crude span detection) against the host speech whatever its source level (source median -5.2 dB; correlation of rendered vs source level -0.23): the route seems to flatten the loudness, to be confirmed by ear. Training-free options (nothing built): a size choice by measured class (small / mid / big) in the pick, a gain on the event span after rendering (the span is known, `insert_events` knows its frames), a tag variant for the text (`<chuckle>`, `<giggle>` or `<laugh:soft>`), and later a context-driven choice by a rule or an LLM. Needs the maintainer's go before anything touches the API.
+
 ## 7. Risks and open decisions
 
 - **The encoder mean is deterministic:** it may render a blurred average event; ProsodyCFM (stage 3) is the planned fix and is part of P4.
@@ -169,4 +266,12 @@ Question: **can the text encoder learn to produce an event from a tag token?** (
 - **Merged `<breath>`:** separate `<sigh>` later if a detector can split them.
 - **Licences (not legal advice):** Emilia-NV audio is CC BY-NC-SA 4.0 (non-commercial, share-alike); the maintainer says JyutVoice is research-only. If that changes, drop the `source=emilia-nv` rows and the
   models trained on them have to be reconsidered. SenseVoice (FunASR Model Open Source License), AST (BSD-3), LAION locator (Apache-2.0) and VoiceCLAP (CC-BY-4.0) have no such limit. The Speech Event Detector
-  (CC BY-NC-SA) was not used. Drama 3 outputs are excluded (section 2). The YouTube story-channel clips are part of `final_v13`, whose consent status is tracked separately.
+  (CC BY-NC-SA) is used for labelling only (section 6.3), never for training. Drama 3 outputs are excluded (section 2). The YouTube story-channel clips are part of `final_v13`, whose consent status is tracked separately.
+
+**2026-11-19: spot check of the tags in `final_v26` (maintainer listening, 12 random tagged clips, seed 20261119; page `tag12/` on :8782, builder `tmp/entities/make_page_tag12.py`, ratings `tmp/entities/tag12/ratings_user.tsv`).** Laugh heard at the tag 10 of 12, laugh heard but tag in the wrong place 1 (#12 `嚯<laugh>嚯嚯`: the transcript already wrote the laugh as 嚯嚯嚯, the maintainer hears "ho ho ho ho" = the laugh itself), no laugh 1 (#6 `嗯嗯，噉<laugh>誒澳門博彩股`, 0.7-1.3 s). A spot check, not a pre-registered audit; with the 39/39 audit it is 50 of 51 heard as laughs. Follow-up found: 128 of the 2,341 tagged clips have the tag touching a written laugh run (69 inside it); proposed fix = replace run + tag by one `<laugh>` in `text_tagged` only, after a 40-clip blind check (not started).
+
+**2026-11-19: audit C60 PASSED (pre-registered in `tmp/entities/tagC60/prereg.md`).** Rule C = keep a laugh tag only if the Speech Event Detector laugh score >= 0.95 (on top of the two-detector agreement): 1,609 placed tags in 1,579 clips outside earlier audits, 60 drawn (seed 20261120), 5 of them shown with the written laugh merged (`哈<laugh>哈哈` -> `<laugh>`). Maintainer by ear: **60 of 60 laugh at the tag** (Wilson 95% lower bound 0.94, bar 0.90). Ratings `tmp/entities/tagC60/ratings_user.tsv`, page `tagC60/` on :8782 (builder `tmp/entities/make_page_tagC60.py`). Applies in v27: rule-C tags only in `text_tagged` (1,650 tags; the others stay in `tags` with placed false) + the written-laugh merge. While listening the maintainer also reported text errors (#6, 8, 15, 23, 27, 37, 39, 49, 56), collected with context-checked siblings in `tmp/entities/v27_user_fixes.tsv`.
+
+**2026-11-20: rule C APPLIED in `final_v27`** (Genkai, job 7629727, verified): 1,648 placed laugh tags in 1,616 clips (was 2,407 in 2,341);
+the 756 others stay in `tags` with placed=false. Written laughs next to a tag merged into it in `text_tagged` (87 clips; chars 哈嚯呵嘻嘿嗬,
+吓 left out of the C60 regex because it is the interjection haa2). See `docs/dataset-correction.md` section 16.

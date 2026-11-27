@@ -6,7 +6,7 @@
 #PJM -j
 # Smoke test of the zoengjyutgaai row builder on a compute node (offline): a few hundred clips planned, a few rows built and verified.
 set -e
-. $HOME/jc/projects/jyutvoice-zjg/code/scripts/genkai/zjg_env.sh
+. ${ZR:-$HOME/jc/projects/jyutvoice-zjg}/code/scripts/genkai/zjg_env.sh
 D=$ZR/data/zjg_smoke
 rm -rf $D
 echo "node $(hostname), $(nproc) cores"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true

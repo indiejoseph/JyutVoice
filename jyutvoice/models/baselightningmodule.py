@@ -283,6 +283,10 @@ class BaseLightningClass(LightningModule, ABC):
             )
 
     def on_before_optimizer_step(self, optimizer):
+        # One norm per parameter tensor costs ~30 ms a step on a 3080 (20% of a duration-sampler step) and the values are only written on logging steps.
+        trainer = getattr(self, "_trainer", None)
+        if trainer is None or trainer.logger is None or self.global_step % max(1, trainer.log_every_n_steps) != 0:
+            return
         self.log_dict(
             {f"grad_norm/{k}": v for k, v in grad_norm(self, norm_type=2).items()}
         )

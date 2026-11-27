@@ -37,6 +37,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from jyutvoice.models.prosody_cfm import ProsodyCFM, mark_class_table, mark_features  # noqa: E402
 from jyutvoice.models.semantic import HEADS, SemanticEncoder  # noqa: E402
 from jyutvoice.prosody import semantic_rows as srows  # noqa: E402
+from jyutvoice.prosody.duration_jitter import jitter_row  # noqa: E402
 from jyutvoice.prosody.semantic_train import SemanticStream  # noqa: E402
 
 
@@ -79,8 +80,11 @@ def make_batch(rows, device, table=None):
         dur[i, :n] = r["dur"].long()
         h[i, :, :m] = r["h"].float().T
         y_lengths[i] = m
-    spk = F.normalize(torch.stack([r["spk"] for r in rows]), dim=1)
-    y_mask = (torch.arange(ty)[None, :] < y_lengths[:, None]).float().unsqueeze(1)
+    spk = F.normalize(torch.stack([r["spk"] for r in rows]).float(), dim=1)
+    # Only the padding is done on the CPU: the alignment and the two expansions below are (B, T_text, T_mel) matmuls, ~0.6 GFLOP a batch, which on the CPU
+    # left the GPU idle most of the time (winrex 2026-11-25: ~1000% CPU, 30% GPU). Same values, computed on `device`.
+    x, mu, dur, h, y_lengths, spk = (t.to(device, non_blocking=True) for t in (x, mu, dur, h, y_lengths, spk))
+    y_mask = (torch.arange(ty, device=device)[None, :] < y_lengths[:, None]).float().unsqueeze(1)
     attn = attn_from_durations(dur, ty)
     mu_y = torch.matmul(mu, attn)  # (B, 80, T_mel): each token's vector repeated over its frames
     h_text_y = torch.matmul(x, attn)  # (B, 192, T_mel)
@@ -89,7 +93,7 @@ def make_batch(rows, device, table=None):
         ids = torch.zeros(B, tt, dtype=torch.long)
         for i, r in enumerate(rows):
             ids[i, : r["ids"].shape[0]] = r["ids"].long()
-        out["mark_y"], out["dist_y"] = mark_features(ids, attn, table)
+        out["mark_y"], out["dist_y"] = mark_features(ids.to(device), attn, table)
     return {k: v.to(device) for k, v in out.items()}
 
 
@@ -175,6 +179,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max-minutes", type=float, default=0.0)
     ap.add_argument("--semantic", action="store_true", help="add the semantic stream (needs caches from scripts/build_semantic_cache.py)")
+    ap.add_argument("--dur-jitter-prob", type=float, default=0.0, help="share of the training rows whose durations are jittered (log-normal, rounded, at least 1 frame) with the target features re-sampled to them, jyutvoice/prosody/duration_jitter.py: the model then also sees durations that are not exactly the alignment of its target, as at inference (default 0: off)")
+    ap.add_argument("--dur-jitter-sigma", type=float, default=0.3, help="with --dur-jitter-prob: log-normal sigma of the duration factor for tokens under 8 frames (longer tokens, pauses, use a third of it)")
     ap.add_argument("--init-from", help="warm start ProsodyCFM from a checkpoint (its model_config is used; new semantic weights start at zero)")
     ap.add_argument("--sem-d-model", type=int, default=128)
     ap.add_argument("--sem-layers", type=int, default=4)
@@ -257,6 +263,8 @@ def main():
         tot, n, tot_aux = 0.0, 0, 0.0
         for g in length_batches(train, a.batch_size, True, rng):
             rs = [train[i] for i in g]
+            if a.dur_jitter_prob > 0:
+                rs = [jitter_row(r, rng, a.dur_jitter_sigma, a.dur_jitter_sigma / 3) if rng.random() < a.dur_jitter_prob else r for r in rs]
             b = make_batch(rs, dev, table)
             with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp):
                 sem_y, aux = stream.condition(rs, b, dev, mode="oracle", ctrl_dropout=a.ctrl_dropout) if stream is not None else (None, None)
@@ -271,12 +279,11 @@ def main():
             sched.step()
             step += 1
             decay = min(a.ema, (1 + step) / (10 + step))
-            with torch.no_grad():
-                pairs = list(zip(ema.parameters(), model.parameters()))
-                if stream is not None:
-                    pairs += list(zip(ema_stream.enc.parameters(), stream.enc.parameters()))
-                for pe, pm in pairs:
-                    pe.mul_(decay).add_(pm.detach(), alpha=1 - decay)
+            with torch.no_grad():  # one fused call over all tensors instead of two kernel launches per parameter
+                pe = list(ema.parameters()) + (list(ema_stream.enc.parameters()) if stream is not None else [])
+                pm = [p.detach() for p in model.parameters()] + ([p.detach() for p in stream.enc.parameters()] if stream is not None else [])
+                torch._foreach_mul_(pe, decay)
+                torch._foreach_add_(pe, pm, alpha=1 - decay)
             tot += float(loss)
             n += 1
         vls = {nm: val_loss(ema, v, dev, sem=ema_stream) for nm, v in valids.items()}

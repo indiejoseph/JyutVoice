@@ -98,6 +98,25 @@ stream, the speaker bias caps the excursion it can produce. H4: the flatness is 
 | B3 | Training fixes for ProsodyCFM (and the sampler), chosen by B2: (a) a speaker-level x-vector (mean over the speaker's clips) instead of the clip's own, which needs a speaker id column the datamodule does not have yet (`episode` exists only for zoengjyutgaai); (b) x-vector swap and **independent condition dropout**: with probability p give a row another clip's x-vector of the same speaker, or zero only `spk_proj`'s term (today `cfg_dropout` zeroes the whole condition at once and `sem_dropout` zeroes only the semantic input, so neither pushes delivery from the speaker into the text), so within-speaker delivery has to come from the text. Dropout alone only makes the model work without the speaker; the swap is what removes the clip's own delivery from the condition. At inference, **guidance on the semantic condition**: `v = v_nosem + w * (v_sem - v_nosem)`, which `sem_dropout` already trains the null branch for (2 passes of the 3.6M-parameter ProsodyCFM); `w` > 1 amplifies the text-driven movement whatever the speaker bias does. Not implemented; the existing `cfg_scale` guides towards the whole condition, not the text; (c) a bottleneck on `spk_proj` (low rank or norm penalty); (d) `--ctrl` as the explicit expressiveness input. | B2, GPU | pick by the gate below |
 | B4 | If H4: the prosody stages are not the lever. Options already on the table: the decoder prompt (open, see decisions-and-known-issues.md) and per-word control overrides beyond the speaker's own range (extrapolation is untested). | B2 | |
 
+**Reference: how often others zero the condition (searched 2026-11-06).** Read from the source code unless marked "snippet" (a search-result summary, paper not read).
+
+| model | what is dropped | rate | guidance at inference |
+|---|---|---|---|
+| [F5-TTS `cfm.py`](https://raw.githubusercontent.com/SWivid/F5-TTS/main/src/f5_tts/model/cfm.py) | `audio_drop_prob` drops the audio context only; a second, **independent** draw `cond_drop_prob` drops audio and text together (code comments call them Voicebox's `p_drop` and `p_uncond`) | 0.3 and 0.2, so the audio context is dropped about 44% of the time (derived: 1 - 0.7 x 0.8) and text 20% | `cfg_strength` 1.0: `pred + (pred - null_pred) * cfg` |
+| [CosyVoice2 `cosyvoice2.yaml`](https://raw.githubusercontent.com/FunAudioLLM/CosyVoice/main/examples/libritts/cosyvoice2/conf/cosyvoice2.yaml) | `mu`, the speaker vector and `cond` zeroed **together**, one mask per row (our `flow/flow_matching.py` does the same) | `training_cfg_rate` 0.2 | `inference_cfg_rate` 0.7 |
+| this repo (`prosody_cfm.py`, `flow_duration_predictor.py`) | the whole condition at once, one mask per row | `cfg_dropout` 0.15 | `cfg_scale` off by default |
+| [Ho & Salimans, classifier-free guidance](https://arxiv.org/abs/2207.12598) | the conditioning, replaced by a null | snippet: typically 0.1 to 0.2, swept in the paper; the paper's own recommended value not read | |
+| [Learnable CFG null embeddings for controllable speech](https://arxiv.org/pdf/2609.25411) | each condition dropped **independently**; speaker and text guided with separate weights | snippet: 0.1 each | separate weights per condition |
+| [DMP-TTS](https://arxiv.org/pdf/2512.09504) | **chained**: style first, timbre only when style is already dropped, text only when both are; aimed at the timbre / style entanglement | snippet: probabilities not found | chained guidance, one strength per level |
+| [VoiceLDM](https://arxiv.org/pdf/2309.13664) | description and content conditions dropped independently | snippet: not found | dual guidance |
+| [Voicebox](https://arxiv.org/abs/2306.15687) | (original source of F5-TTS's `p_drop` / `p_uncond`) | not read: the PDF fetch returned no text | |
+
+Also found: [ICLR 2025 "No Training, No Problem"](https://proceedings.iclr.cc/paper_files/paper/2025/hash/bf331c87e29f473b610336f00fe1cb51-Abstract-Conference.html) argues for independent condition guidance **without** dropout training (snippet only), and
+[Towards Flow-Matching-based TTS without Classifier-Free Guidance](https://arxiv.org/pdf/2504.20334) changes the F5-TTS training target so inference needs one pass instead of two (relevant to the speed goal; not read).
+
+What it means for B3 b: F5-TTS is the closest precedent for dropping one condition term more often than the whole condition (two independent draws, the audio context at 0.3 on top of the joint 0.2), which is the shape proposed for `spk_proj`'s term. Our 0.15 and CosyVoice2's 0.2 sit in the usual
+0.1 to 0.2 range but zero everything at once. A starting value for the x-vector term is 0.3, **not validated for this model**; the rate is a B3 experiment. DMP-TTS (chained) and the independent-drop papers are the references for separating speaker from delivery; none of the sources measured the flat-reference symptom of B.
+
 **Gate for any B3 candidate.** The semantic run must still satisfy `val < none` and `shuffle > val`, and this must now be **reported per delivery bucket** (flat / mid / dramatic references or speakers), not
 only overall; the B1 curve must flatten (render range less tied to reference range) without losing speaker similarity (CAMPPlus cosine to the reference) and with syllable error within about 0.3 points.
 Paired listening by the maintainer is the final judge.
@@ -122,14 +141,14 @@ written, nothing measured.** It is the unsupervised counterpart of the measured 
   the combination of the knobs. Candidates: one code per word or phrase (matches the per-unit control design, composes with FiLM), plus an optional sentence-level code for arousal. Pick by the first experiment, not by argument.
 - **Quantiser.** Plain VAE and VQ-VAE both tend to collapse (posterior collapse, dead codes). Prefer FSQ (a few levels per dimension, no codebook to collapse) or EMA-VQ with dead-code reset, with a deliberately small bottleneck (tens of codes, a few dimensions).
 - **Where it plugs in.** As extra semantic channels into the existing FiLM path (`ProsodyCFM(sem_dim=...)`), like the `--ctrl` channels; `SemanticEncoder(feat_dim=...)` already takes per-unit features, so the per-unit posterior is a short step from
-  existing code. The code gets its own dropout so a null branch exists for guidance (B3 b).
+  existing code. The code gets its own dropout so a null branch exists for guidance (B3 b; rates others use are in the reference table in B).
 - **Prior.** A head on the semantic encoder predicts the code distribution from the text; sampling from it gives text-driven delivery, a reference clip's code gives transfer, a hand-picked code gives control.
 
 **Risks.**
 1. **Leakage.** The code carries whatever is easiest to carry: the speaker's pitch level, the phone identity, or the clip's absolute loudness. Mitigation: speaker-relative inputs, the small bottleneck, phone conditioning on the encoder side, and a **probe**:
    train a classifier from the code to speaker id and to the phone sequence; both must be near chance.
 2. **Shortcut stays.** If the x-vector still tells ProsodyCFM how expressive the clip is, the model can ignore the code. This is why C depends on B2/B3 (speaker-level x-vector or swap) and is not a replacement for them.
-3. **Uninterpretable tokens.** Unsupervised codes will not be named "angry". Name them afterwards by correlating with the measured stats (pitch range, energy dynamics, rate) and the LLM valence / arousal labels. SenseVoice emotion tags are saturated on the actor domain
+3. **Uninterpretable tokens.** (Section E proposes Drama 3 takes, verified by measurement, as a source of names and of range; blocked until its licence question S0 is answered.) Unsupervised codes will not be named "angry". Name them afterwards by correlating with the measured stats (pitch range, energy dynamics, rate) and the LLM valence / arousal labels. SenseVoice emotion tags are saturated on the actor domain
    (ANGRY for ~95% of clips), so they cannot name codes there.
 4. **Data range.** The code learns only what varies in the data. Monologue and news style gives pace, range and emphasis variation, not anger or joy; the actor set (zoengjyutgaai) has the range but one speaker (and confounds speaker with delivery).
 5. **Control vs code.** Per-unit `--ctrl` stays the explicit control surface; the code is for what the knobs cannot say. Do not remove `--ctrl` for it.
@@ -208,6 +227,52 @@ Under R2 the readings and the meaning labels come from the same encoder, so the 
 | X5 | Where do the two streams meet, and is the phone encoder frozen throughout? | consumer-side FiLM with a frozen phone encoder (default), against fusing once into `x_enc`, against an unfrozen phone encoder: intelligibility, speaker similarity, the X2 / X3 measures |
 
 Order: R1 and the pydips-free path can be tried at any time, but A3 gates removing pydips from the deployed API. X2 to X5 wait for B1/B2, because the x-vector shortcut (B) would otherwise hide whether the text vectors are used at all.
+
+### E. Synthetic delivery data from Drama 3 (proposal, 2026-11-10; nothing generated)
+
+**Idea (maintainer, 2026-11-10).** Use Fish Audio's Drama 3 (`fishaudio/drama-3-int4`, served on the AISS pod, see the Drama 3 memory) to generate training clips with controlled delivery. The maintainer wrote "Drama4"; no model of that
+name is on the Hub (org listing of 2026-11-10: drama-3, drama-3-int4, s2-pro, s1-mini, fish-speech-1.x), so this section assumes Drama 3. Our decoder stays HiFT (codec comparison of 2026-11-10: equal ASR round trip, mixed
+objective metrics, Fish's decode path about 4.8x the compute, licence blocks the product). Only the Drama 3 **audio** would be used, resampled into our own 24 kHz mel pipeline.
+
+**Why it might help.** B and C both need delivery that varies **within one speaker and one text**, which real data hardly has (C risk 4: the actor set has the range but one speaker and confounds speaker with delivery; the corpus gives
+pace and range variation, not anger or joy). Drama 3 can render one sentence in one cloned voice under different style prefixes, point tags and scoped tags, so the pairs it gives (same text, same speaker, different delivery) are
+direct material for the B3 b swap / dropout, the C1 leakage probes (a code that sees delivery, not speaker or phone, is exactly what such pairs test), the per-bucket gate in B and the X2 check.
+
+**Control tokens: learned by a VAE, or taken from Drama 3? (maintainer, 2026-11-10: "we wanted a VAE to learn the control tokens, now we can use Drama 3 for it").** Section C learns an unlabelled delivery code, and its two weak points are risk 3 (the tokens
+are unnamed) and risk 4 (real data lacks the range). Drama 3 addresses both, but its prompt is not the same thing as what the audio does, so there are three ways to use it:
+
+| option | what | strength | weakness |
+|---|---|---|---|
+| V | C as written: unsupervised code (FSQ / VQ) over measured prosody features of real clips | learns what is actually in the audio; needs no labels | tokens unnamed; range limited to real data |
+| T | Supervised tokens: the Drama 3 prompt is the label (plain, excited, angry, sad, whisper, slow, emphasis), ProsodyCFM is conditioned on the token | named from day one; controllable by name; matched pairs by construction | **the prompt is not the truth**: 65% to 80% of whisper takes are not whispered and `[amused]` showed no clear change in the one take tested, so failed takes carry the wrong label; the vocabulary is fixed by what Drama 3 does; its non-speech tags (`[sighs]`, `[laughs]`, `[gasps]`) are audio events, and the frozen phone stream has no tokens for them, so a prosody token cannot produce them |
+| H | Hybrid: the code of V (FSQ over measured features), trained on real clips plus the **verified** Drama 3 takes; the prompts then name the codes (E10) and the paired takes are the swap / leakage pairs; optionally a small head that maps a prompt name to a code prior, so "angry" selects a code | truth comes from measurement, names from the prompts, range from Drama 3 | needs the same S0 licence answer; code naming can still be partial |
+
+Recommendation (not decided): **H**, with T's label noise handled the same way in any option: a take keeps its prompt label only if its **measured** energy, pitch range and rate differ from the plain read in the expected direction by a margin (S2); otherwise it is
+relabelled by measurement or dropped. T alone is a fallback if V's codes stay unnamed after E10. Non-speech tags are out of scope for any prosody token.
+
+**Blocker: the licence (not legal advice; read before anything else).** The Drama 3 Community License (copy in `tmp/pod_drama3/model/LICENSE`, Use Restrictions) says: "You will not use the Fish Audio Materials or Derivative Works, or any output or
+results of the Fish Audio Materials or Derivative Works, to create, train, distill, or improve any foundational generative AI model or any speech, audio, or voice generation model (excluding the Models or Derivative Works)". JyutVoice is a speech
+generation model, so training on Drama 3 output is prohibited on its face, whatever our revenue. The same licence gives no right to offer a Hosted Service without a separate written agreement (III c), and forbids imitating an identifiable person's voice
+without consent. The standing rule is no forging or bypassing of licences, so the only routes are: written permission or a separate licence from Fish Audio for training on outputs (the licence names business@fish.audio for notices; the maintainer decides whether to ask),
+a different generator whose licence allows it, or dropping the idea. S1 to S5 are conditional on S0.
+
+**Other constraints already known.**
+- **Controls are weak and random** (measured 2026-11-10, one cloned voice): no `seed`, every take differs; `<whisper>` / `[whispering]` came out whispered in 20% (prefix) to 35% (scoped) of takes; `[angry]` gave +0.6 dB and +15% length; `[sad]` +38% length, lower pitch;
+  `[amused]` no clear change. So every take has to be **measured** (energy, pitch range, rate: the heatmap statistics) and only takes that really differ from the plain read are kept; best-of-N is needed (N = 10 gives about 89% to 99% for whisper).
+- **Teacher errors.** Random mispronunciations or dropped words (R8 read back four colloquial sentences almost exactly, one 嘅 dropped in a code-mixed one). Filters: R8 CER, agreement of the run22 heard Jyutping with the intended reading, one speaker (diarizer), level / DNSMOS.
+- **Voices need consent.** References come from the playground voices, `zoeng` or the maintainer's own recordings. No speaker from the corpus (consent batches) and no identifiable person without consent.
+- **Domain gap.** Synthetic clips carry the generator's own artefacts. Real data stays the base; synthetic rows are tagged `source=drama3`, capped in share, reported per delivery bucket, and **never** used in any evaluation set (recogniser, ASR, SER, listening references).
+- **Compute scope.** The pod guide limits AISS compute to SpeakAble HK work and says corpus bulk work needs founder sign-off. The 2026-11-10 test was run on the maintainer's explicit request; a data-generation run needs the same OK.
+  Throughput is known only at one request at a time (0.4 to 1.5 s per sentence); concurrency is untested.
+
+| step | what | needs | decides |
+|---|---|---|---|
+| S0 | Licence decision: ask Fish Audio for written permission to train on outputs, pick another generator, or stop. No generation before the answer. | maintainer | whether S1 to S5 can exist at all |
+| S1 | Pilot spec: about 100 sentences from the LLM-labelled text (varied valence / arousal), 2 consented voices, 4 delivery prompts (plain, style prefix, point tags, whisper), 3 takes: 2,400 requests, roughly 40 minutes at one request at a time (estimate from the single-request latency). | S0, a pod OK | cost and the take table for S2 |
+| S2 | Measure each take: R8 CER, run22 Jyutping agreement, single speaker, heatmap statistics. Report per prompt and voice how many takes differ from the plain read by a stated margin (pick the margin from the real clips' spread), and how many are clean. | S1 | which delivery controls Drama 3 delivers reliably in Cantonese |
+| S3 | Probe use (C1, small scale): compare V (real clips only), T (prompt-label tokens from the verified takes) and H (code trained on real plus verified takes, named by the prompts). Same-text, same-speaker pairs are the leakage and delivery test. Report reconstruction against the per-unit-mean baseline, speaker / phone probes, and for T and H whether the token / code moves the measured energy and pitch of a render in the labelled direction. No change to deployed models. | S2, C1 | which of V / T / H to carry into C2 |
+| S4 | Training use (B3 b / C2): add the filtered clips to the delivery stages at a capped share; compare with real-only per delivery bucket (gate of B and C; kept clips' R8 CER no worse than the real corpus). | S2, B3 | whether synthetic delivery range transfers to real references; maintainer listening is the judge |
+| S5 | Scale only if S4 beats real-only; otherwise stop. | S4 | volume |
 
 ## Pipeline
 

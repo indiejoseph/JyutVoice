@@ -56,6 +56,7 @@ def main():
     parser.add_argument("--dp_pause_temperature", type=float, default=1.0, help="flow duration sampler: noise scale for pause tokens (punctuation, sentence edges)")
     parser.add_argument("--prosody_temperature", type=float, default=0.5, help="ProsodyCFM noise scale")
     parser.add_argument("--prosody_strength", type=float, default=0.75, help="How much ProsodyCFM detail to keep (1 = full, 0 = encoder mean)")
+    parser.add_argument("--min_e_nucleus", type=int, default=0, help="Floor in frames for the nucleus of e before ng / k (0 = off; 3 or 4 fix e heard as i in geng, zeng, leng)")
     parser.add_argument("--no_prosody", action="store_true", help="skip ProsodyCFM: the decoder gets the encoder's mean")
     parser.add_argument("--no_trim_edges", action="store_true", help="keep the decoder's own pad frames at both ends (by default they are silenced: a voice-dependent noise floor, heard as a breath)")
     parser.add_argument("--events_dir", default=None, help="Real event sounds for the text tags <laugh> <throat> (default: <onnx_dir>/events when it exists); see docs/control-tags.md")
@@ -88,7 +89,7 @@ def main():
 
     kwargs = dict(
         device=device, n_timesteps=args.n_timesteps, rounding=args.rounding, length_scale=args.length_scale, dp_temperature=args.dp_temperature,
-        dp_pause_temperature=args.dp_pause_temperature, prosody_temperature=args.prosody_temperature, prosody_strength=args.prosody_strength,
+        dp_pause_temperature=args.dp_pause_temperature, prosody_temperature=args.prosody_temperature, prosody_strength=args.prosody_strength, min_e_nucleus=args.min_e_nucleus,
         use_prosody=not args.no_prosody, trim_edges=not args.no_trim_edges,
     )  # fmt: skip
     # event tags (<laugh> ...) cut the text into runs; a tag next to a run becomes a real sound put into that run's features

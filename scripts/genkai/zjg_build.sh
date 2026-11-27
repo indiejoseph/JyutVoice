@@ -6,7 +6,7 @@
 #PJM -j
 # The zoengjyutgaai rows (5-25 s clips): plan (normalise, segment with pydips), build (CAMPPlus, S3 tokens, flow-encoder decoder_h, silence flags), verify.
 set -e
-. $HOME/jc/projects/jyutvoice-zjg/code/scripts/genkai/zjg_env.sh
+. ${ZR:-$HOME/jc/projects/jyutvoice-zjg}/code/scripts/genkai/zjg_env.sh
 D=$ZR/data/zjg
 echo "node $(hostname), $(nproc) cores"
 $PY scripts/build_zjg_dataset.py plan --parquet "$ZR/data/zjg_raw/data/*.parquet" --out-dir $D --workers 28

@@ -15,6 +15,9 @@ import numpy as np
 ENCODER_OUTPUTS = ("encoder_output", "mu_x", "x_mask")
 
 
+_LANG_EN = 2  # jyutvoice.text.LANGUAGE_CODES['en']
+
+
 def _cumsum(a: np.ndarray, axis: int = -1) -> np.ndarray:
     """float32 running total accumulated in double, as `torch.cumsum` does on the CPU: the frame boundaries are `ceil`s of these totals, and a float32 accumulation
     differs from torch's in the last bit (55.000004 against 55.0), which moves a boundary by a frame."""
@@ -35,6 +38,35 @@ def punctuation_ids():
     from jyutvoice.text.symbols import punctuations, symbols
 
     return sorted({symbols.index(p) for p in punctuations if p in symbols})
+
+
+_NUCLEUS_VOWELS = frozenset({"a", "aa", "e", "eo", "i", "o", "oe", "u", "yu"})
+
+
+def e_nucleus_indices(x: np.ndarray, tone: np.ndarray, syllable_pos: np.ndarray) -> list:
+    """Token positions of the nucleus of every syllable whose vowel is `e` and whose last sound is `ng` or `k` (zeng, seng, geng, ceng, leng, zek ...), from (T,) arrays of symbol
+    ids, tones and syllable positions (blanks and punctuation have tone 0 and are skipped; a syllable starts where syllable_pos is 1). These are the syllables whose long [E:]
+    the duration sampler tends to shorten into the closer vowel (docs/duration-prosody-review.md, section 7): see `min_e_nucleus` of `OnnxAcousticModel.__call__`."""
+    from jyutvoice.text.symbols import symbols
+
+    sy = [symbols[int(i)] for i in x]
+    groups, cur = [], []
+    for j, s in enumerate(sy):
+        if s == "_" or int(tone[j]) == 0:
+            continue
+        if int(syllable_pos[j]) == 1 and cur:
+            groups.append(cur)
+            cur = []
+        cur.append(j)
+    if cur:
+        groups.append(cur)
+    out = []
+    for g in groups:
+        n = next((j for j in g if sy[j] in _NUCLEUS_VOWELS), None)
+        after = [sy[j] for j in g if n is not None and j > n and sy[j] != "_"]
+        if n is not None and sy[n] == "e" and after and after[-1] in ("ng", "k"):
+            out.append(n)
+    return out
 
 
 def token_temperatures(pause_mask: np.ndarray, speech: float, pause: float) -> np.ndarray:
@@ -60,12 +92,31 @@ def round_durations(logw: np.ndarray, rounding: str = "ceil") -> np.ndarray:
     raise ValueError(f"rounding must be 'ceil', 'round' or 'cumulative', got {rounding!r}")
 
 
-def frame_counts(w: np.ndarray, length_scale: float = 1.0):
+def english_token_scale(x: np.ndarray, lang: np.ndarray, scale: float, english: int = _LANG_EN) -> Optional[np.ndarray]:
+    """(T,) float32 per-token length factor that stretches the English sounds of a code-mixed sentence by `scale`, or None when `scale` is 1 (off).
+
+    English tokens are those with the English language id; a blank (symbol id 0) between two English tokens belongs to the word and is stretched with it, the blanks at the
+    edges of the English phrase, the Cantonese sounds and every mark (a mark carries the matrix language id, so a pause is never stretched) keep 1. `x`, `lang`: (T,)
+    arrays, blanks included. See `english_length_scale` of `OnnxAcousticModel.__call__`."""
+    if scale <= 0:
+        raise ValueError(f"english_length_scale must be positive, got {scale}")
+    if scale == 1.0:
+        return None
+    is_en = np.asarray(lang) == english
+    inner = np.zeros_like(is_en)
+    inner[1:-1] = (np.asarray(x)[1:-1] == 0) & is_en[:-2] & is_en[2:]
+    return np.where(is_en | inner, np.float32(scale), np.float32(1.0)).astype(np.float32)
+
+
+def frame_counts(w: np.ndarray, length_scale: float = 1.0, token_scale: Optional[np.ndarray] = None):
     """Durations (1, 1, T) -> (counts (T,) int64, y_len): the frames of every token, as the alignment synthesise builds from them.
 
-    Every duration is rounded up and then scaled by `length_scale` (so a scale other than 1 gives fractional durations); the mel has int(sum) frames (at least 1)
-    and token k owns the frames from ceil(cumsum up to k-1) to ceil(cumsum up to k), cut at the end of the mel."""
+    Every duration is rounded up and then scaled by `length_scale` (so a scale other than 1 gives fractional durations), and by the token's own factor `token_scale` (T,) when
+    given (`english_token_scale`); the mel has int(sum) frames (at least 1) and token k owns the frames from ceil(cumsum up to k-1) to ceil(cumsum up to k), cut at the end
+    of the mel."""
     w_ceil = np.ceil(w).astype(np.float32) * np.float32(length_scale)
+    if token_scale is not None:
+        w_ceil = w_ceil * np.asarray(token_scale, dtype=np.float32).reshape((1,) * (w_ceil.ndim - 1) + (-1,))
     y_len = max(int(np.float32(w_ceil.astype(np.float64).sum())), 1)
     cum = _cumsum(w_ceil.reshape(-1))
     ends = np.clip(np.ceil(cum), 0, y_len).astype(np.int64)
@@ -161,6 +212,8 @@ class OnnxAcousticModel:
         prosody_temperature: float = 0.5,
         prosody_strength: float = 0.75,
         use_prosody: bool = True,
+        min_e_nucleus: int = 0,
+        english_length_scale: float = 1.0,
         seed: Optional[int] = None,
         randn: Optional[Callable[[tuple], np.ndarray]] = None,
     ) -> AcousticResult:
@@ -169,7 +222,15 @@ class OnnxAcousticModel:
         `rounding` (default: the exported model's own) and `length_scale` as in `JyutVoiceTTS.synthesise`; `dp_temperature` / `dp_pause_temperature` are the noise scales
         of the flow duration sampler for speech tokens and pause tokens (ignored by the regression predictor); `prosody_temperature` that of ProsodyCFM;
         `prosody_strength` blends the ProsodyCFM output back towards the encoder mean (1: full prosody, 0: the mean, same as `use_prosody=False`). The noise comes from
-        `randn(shape)` (default: numpy's generator, seeded by `seed`); the duration noise is drawn first."""
+        `randn(shape)` (default: numpy's generator, seeded by `seed`); the duration noise is drawn first.
+
+        `min_e_nucleus` (default 0 = off): the sampled duration of the nucleus of an `e` before `ng` / `k` (`e_nucleus_indices`) is raised to at least that many frames before the
+        length scale. 3 fixes about 2 of 3 of the cases where the sampler shortens such an `e` into `i` (geng, zeng, leng; 4 is stronger), costs about one frame per such syllable,
+        and makes `heng` (colloquial hang) worse; it is an inference guard, not a trained behaviour.
+
+        `english_length_scale` (default 1 = off): an extra factor on the length of the English sounds of a code-mixed sentence (the tokens with the English language id and the
+        blanks inside them), on top of `length_scale`; Cantonese and the pauses are untouched. It is an inference knob, not a trained behaviour: it lengthens what the duration
+        sampler gives (see `english_token_scale`)."""
         if x.shape[0] != 1:
             raise ValueError("one sentence at a time (batch size 1)")
         if x.shape[1] > self.max_tokens:
@@ -196,7 +257,12 @@ class OnnxAcousticModel:
         else:
             logw = self.dp.run(["logw"], {"encoder_output": enc_out, "x_mask": x_mask})[0]
         w = round_durations(logw, rounding or self.default_rounding)
-        counts, _ = frame_counts(w, length_scale)
+        if min_e_nucleus > 0:
+            idx = e_nucleus_indices(x[0], tone[0], syllable_pos[0])
+            if idx:
+                w = np.array(w, copy=True)
+                w[..., idx] = np.maximum(w[..., idx], np.float32(min_e_nucleus))
+        counts, _ = frame_counts(w, length_scale, english_token_scale(x[0], lang[0], english_length_scale))
         if counts.sum() == 0:
             raise ValueError("the sentence has no frames: empty text?")
 

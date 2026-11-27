@@ -58,6 +58,13 @@ A Hugging Face `datasets` directory (or a glob of shard directories) with column
 `dataset_path` may be a list: parts are joined on their **common columns**. That bites: a part without `silence` switches pause-aware alignment off for *all* rows, so MCE needed
 `scripts/add_silence_column.py`. Teacher rows set `teacher_prior_weight: 0` (they train durations only).
 
+**Leaving rows out by id (`exclude_ids`).** `TextMelDataModule(exclude_ids=<file or list of files>)` removes the rows whose `id` is listed (one id per line, `#` comments and a `.flac`
+suffix are fine). It runs *after* the train / validation split, so every kept row stays on the side it was on without the list and validation losses remain comparable with earlier runs;
+the listed rows disappear from both sides, and the log prints how many were removed. Default `None` = nothing changes, no shipped config sets it. The forced-alignment pilot
+(`tmp/fa_pilot/`, see its memory note) produced two lists: `drop_mce.txt` (200 MCE ids: 106 text does not match the audio, 77 recording stops before the text ends, 17 both; 0.48 h)
+and `drop_cv.txt` (187 Common Voice ids, CV is not in v1). Verified on the local MCE shards: 200 of 200 ids present, 196 removed from train and 4 from validation. Copy the list next to
+the shards on the machine that trains (it is not in git: `tmp/` is ignored). Tests: `tests/test_datamodule_exclude.py`.
+
 `datasets` 4.x writes `Sequence` features as `List`, which 3.x cannot read (also inside the Arrow schema metadata). Shards written with 4.x must go through
 `scripts/downgrade_hf_features.py '<glob>'` before a 3.x machine can load them (verified: tables equal).
 

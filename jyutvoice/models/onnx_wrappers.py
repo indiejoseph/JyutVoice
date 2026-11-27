@@ -63,21 +63,41 @@ class DurationPredictorWrapper(nn.Module):
 
 
 class FlowDurationSamplerWrapper(nn.Module):
-    """`FlowDurationPredictor.forward` without guidance (cfg_scale 0, the setting of every model trained so far) and with the noise as an input."""
+    """`FlowDurationPredictor.forward` without guidance (cfg_scale 0, the setting of every model trained so far) and with the noise as an input.
+    A Phase 1 predictor (docs/phase1-coupled-delivery.md 2b) takes extra inputs, in this order after `noise`: `pause_mask` (B, T) float 0/1 when built with
+    `pause_embed` or a latent, `clause_pos` (B, T) when built with `clause_pos`, `z_noise` (B, latent_dim) = randn * z temperature when built with a latent
+    (z is drawn from the text prior inside the graph). `input_names()` lists them."""
 
-    def __init__(self, dp, n_steps: int = 10):
+    def __init__(self, dp, n_steps: int = 10, max_tokens: int = 1024):
         super().__init__()
         if dp.infer_cfg_scale != 0.0:
             raise ValueError(f"the sampler graph has no guidance branch, but this predictor's infer_cfg_scale is {dp.infer_cfg_scale}")
         if dp.bert_proj is not None:
             raise ValueError("a duration predictor with BERT features is not exportable by this wrapper")
-        self.dp = copy.deepcopy(dp)
+        self.dp = copy.deepcopy(dp).eval()
         self.dp.grad_scale = 1.0  # the training-time gradient scaling is the identity in the forward pass: keep it out of the graph
         self.n_steps = n_steps
+        self.use_pause = self.dp.pause_emb is not None or self.dp.latent_dim > 0
+        self.use_clause = self.dp.clause_proj is not None
+        self.use_z = self.dp.latent_dim > 0
+        if self.dp.vel_attn is not None:  # RoPE tables are built lazily and baked in by the tracer: build them for the longest input first
+            with torch.no_grad():
+                m = torch.ones(1, 1, max_tokens)
+                self.dp.forward_velocity(torch.zeros(1, 1, max_tokens), torch.zeros(1), torch.zeros(1, self.dp.filter_channels, max_tokens), m)
 
-    def forward(self, encoder_output, x_mask, spk_embed, noise):
+    def input_names(self):
+        return ["encoder_output", "x_mask", "spk_embed", "noise"] + ["pause_mask"] * self.use_pause + ["clause_pos"] * self.use_clause + ["z_noise"] * self.use_z
+
+    def forward(self, encoder_output, x_mask, spk_embed, noise, *extra):
         """encoder_output (B, C, T), x_mask (B, 1, T), spk_embed (B, spk_dim) L2-normalised, noise (B, 1, T) = randn * temperature (per token) -> log durations (B, 1, T)."""
-        cond = self.dp.extract_cond(encoder_output, x_mask, g=spk_embed)
+        extra = list(extra)
+        pause_mask = extra.pop(0) > 0.5 if self.use_pause else None
+        clause_pos = extra.pop(0) if self.use_clause else None
+        z = None
+        if self.use_z:
+            mu, logvar = self.dp.prior(encoder_output, x_mask)
+            z = mu + torch.exp(0.5 * logvar) * extra.pop(0)
+        cond = self.dp.extract_cond(encoder_output, x_mask, g=spk_embed, pause_mask=pause_mask, clause_pos=clause_pos, z=z)
         w = noise * x_mask
         dt = 1.0 / self.n_steps
         for i in range(self.n_steps):

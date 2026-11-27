@@ -1,14 +1,31 @@
+import os
+
 import numpy as np
 import torch
 
 from jyutvoice.utils.monotonic_align.core import maximum_path_c
 
 
+def _gpu_impl():
+    if os.environ.get("JYUTVOICE_MAS", "").lower() == "cpu":
+        return None
+    try:
+        from jyutvoice.utils.monotonic_align.mas_triton import maximum_path_gpu
+    except Exception:  # noqa: BLE001  (no triton: the Cython path)
+        return None
+    return maximum_path_gpu
+
+
 def maximum_path(value, mask):
-    """Cython optimised version.
+    """Monotonic alignment search. CUDA tensors: the Triton kernel (mas_triton.py, bit-identical path, no copy to the CPU); otherwise, or with
+    JYUTVOICE_MAS=cpu, the Cython version.
     value: [b, t_x, t_y]
     mask: [b, t_x, t_y]
     """
+    if value.is_cuda:
+        gpu = _gpu_impl()
+        if gpu is not None:
+            return gpu(value, mask)
     value = value * mask
     device = value.device
     dtype = value.dtype

@@ -35,6 +35,32 @@ def column_values(ds, name):
     return col.to_pylist()
 
 
+def load_exclude_ids(paths):
+    """Row ids to leave out of training: one text file (or a list of them), one id per line; blank lines and `#` comments are ignored, and so is a `.flac` / `.wav` suffix on an id
+    (the forced-alignment drop lists name audio files)."""
+    if not paths:
+        return set()
+    paths = [str(paths)] if isinstance(paths, (str, os.PathLike)) else [str(p) for p in paths]
+    ids = set()
+    for p in paths:
+        with open(os.path.expanduser(p), encoding="utf-8") as fh:
+            for line in fh:
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    ids.add(line[:-5] if line.endswith((".flac", ".opus")) else line[:-4] if line.endswith(".wav") else line)
+    return ids
+
+
+def load_spk_override(path):
+    """{row id: float32 (192,) x-vector} from an .npz with `ids` (strings) and `spk` (N, 192), written by scripts/build_spk_override.py; empty without a path."""
+    if not path:
+        return {}
+    z = np.load(os.path.expanduser(str(path)), allow_pickle=False)
+    ids, spk = z["ids"], z["spk"].astype(np.float32)
+    assert spk.ndim == 2 and len(ids) == len(spk), (spk.shape, len(ids))
+    return {str(i): v for i, v in zip(ids, spk)}
+
+
 def read_audio(cell):
     """(float32 mono array, sampling rate, path or None) from an `audio` cell in any of its forms: encoded bytes (`Audio(decode=False)`, what
     `setup()` casts to), a decoded dict {"array", "sampling_rate"} (datasets < 4) or datasets >= 4's torchcodec AudioDecoder."""
@@ -85,6 +111,8 @@ class TextMelDataModule(LightningDataModule):
         teacher_prior_weight=1.0,
         dur_weight_counts=None,
         dur_weight_min_count=0,
+        exclude_ids=None,
+        spk_override=None,
     ):
         super().__init__()
 
@@ -164,6 +192,16 @@ class TextMelDataModule(LightningDataModule):
         # train / validation partition, so validation rows leak into other ranks' training data)
         ds = ds.train_test_split(test_size=self.hparams.dataset_valid_ratio, seed=self.hparams.seed)
 
+        # `exclude_ids` (text files, one row id per line) comes AFTER the split on purpose: every kept row stays on the side of the split it was on without the list, so the
+        # validation rows (and the losses) stay comparable with earlier runs; the listed rows just disappear from both sides.
+        exclude = load_exclude_ids(self.hparams.exclude_ids)
+        if exclude:
+            for side in ("train", "test"):
+                drop = np.fromiter((x in exclude for x in column_values(ds[side], "id")), dtype=bool, count=len(ds[side]))
+                if drop.any():
+                    ds[side] = ds[side].select(np.flatnonzero(~drop).tolist())
+                print(f"[TextMelDataModule] exclude_ids: {int(drop.sum())} of {len(drop)} {side} rows removed ({len(exclude)} ids listed)")
+
         self.trainset = (
             TextMelDataset(  # pylint: disable=attribute-defined-outside-init
                 ds["train"],
@@ -184,6 +222,7 @@ class TextMelDataModule(LightningDataModule):
                 self.hparams.teacher_prior_weight,
                 self.hparams.dur_weight_counts,
                 self.hparams.dur_weight_min_count,
+                spk_override=self.hparams.get("spk_override"),
             )
         )
         self.validset = (
@@ -206,6 +245,7 @@ class TextMelDataModule(LightningDataModule):
                 self.hparams.teacher_prior_weight,
                 self.hparams.dur_weight_counts,
                 self.hparams.dur_weight_min_count,
+                spk_override=self.hparams.get("spk_override"),
             )
         )
 
@@ -270,8 +310,12 @@ class TextMelDataset(torch.utils.data.Dataset):
         teacher_prior_weight=1.0,
         dur_weight_counts=None,
         dur_weight_min_count=0,
+        spk_override=None,
     ):
         self.dataset = dataset
+        # {row id: x-vector} that replaces the row's own `spk_emb` (scripts/build_spk_override.py: same-speaker swap or speaker mean), so the stages that read the
+        # x-vector learn who is speaking but not how this clip was delivered (docs/semantic-prosody.md section B). Rows not in the file keep their own.
+        self.spk_override = load_spk_override(spk_override)
         # {character: how often the teacher saw it in training}; with `dur_weight_min_count` > 0 the tokens of characters seen less often get weight 0 in the
         # duration loss (the teacher reads them badly, so its timing there is not a target): see get_dur_weight
         self.char_counts = json.load(open(dur_weight_counts, encoding="utf-8")) if dur_weight_counts and dur_weight_min_count > 0 else None
@@ -346,7 +390,9 @@ class TextMelDataset(torch.utils.data.Dataset):
             mel = None  # filled in below once the flow-encoder states give the length
 
         # Load pre-computed speaker embedding from dataset, or provide default
-        if "spk_emb" in row:
+        if row.get("id") in getattr(self, "spk_override", {}):  # getattr: datasets built without __init__ (tests)
+            spk_emb = torch.from_numpy(self.spk_override[row["id"]].copy())
+        elif "spk_emb" in row:
             spk_emb = (
                 torch.tensor(row["spk_emb"], dtype=torch.float32)
                 if not isinstance(row["spk_emb"], torch.Tensor)

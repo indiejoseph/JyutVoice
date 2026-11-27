@@ -2,7 +2,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from jyutvoice.models.flow_duration_predictor import SinusoidalPosEmb, ConvNeXt1DBlock
+from jyutvoice.models.flow_duration_predictor import SinusoidalPosEmb, ConvNeXt1DBlock, make_norm
 
 
 MARK_CLASSES = 6  # 0 no punctuation ahead, 1 comma, 2 full stop, 3 question mark, 4 exclamation mark, 5 other (… ' -)
@@ -62,6 +62,10 @@ class ProsodyCFM(nn.Module):
         use_mark: bool = False,
         sem_dim: int = 0,
         sem_dropout: float = 0.1,
+        norm: str = "group",
+        velocity: str = "pointwise",
+        n_vel_blocks: int = 2,
+        vel_channels: int = 128,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -129,14 +133,27 @@ class ProsodyCFM(nn.Module):
                     dilation=d,
                     mlp_ratio=4,
                     p_dropout=p_dropout,
+                    norm=norm,
                 )
             )
 
-        # Velocity output projection
+        # Velocity: "pointwise" (set C / D: every frame is its own ODE) or "coupled" (docs/phase1-coupled-delivery.md 2c, the light version): the noisy
+        # state goes through `n_vel_blocks` narrow ConvNeXt blocks (channel norm, `vel_channels` wide) at every step, so neighbouring frames are drawn together
+        if velocity not in ("pointwise", "coupled"):
+            raise ValueError(f"velocity must be 'pointwise' or 'coupled', got {velocity!r}")
+        if velocity == "coupled":
+            vc = vel_channels
+            self.vel_in = nn.Conv1d(hidden_channels, vc, 1)
+            self.vel_blocks = nn.ModuleList(
+                ConvNeXt1DBlock(vc, kernel_size, dilations[i % len(dilations)], 2, p_dropout, norm="channel") for i in range(n_vel_blocks)
+            )
+        else:
+            vc = hidden_channels
+            self.vel_in = self.vel_blocks = None
         self.out_proj = nn.Sequential(
-            nn.GroupNorm(1, hidden_channels),
+            make_norm("channel" if (norm == "channel" or velocity == "coupled") else "group", vc),
             nn.GELU(),
-            nn.Conv1d(hidden_channels, in_channels, 1),
+            nn.Conv1d(vc, in_channels, 1),
         )
         nn.init.zeros_(self.out_proj[-1].weight)
         nn.init.zeros_(self.out_proj[-1].bias)
@@ -230,6 +247,10 @@ class ProsodyCFM(nn.Module):
         x_in = self.target_proj(h_t)
         t_emb = self.time_emb(t).unsqueeze(-1)  # (B, C, 1)
         h = (x_in + cond + t_emb) * y_mask
+        if self.vel_blocks is not None:
+            h = self.vel_in(h) * y_mask
+            for block in self.vel_blocks:
+                h = block(h, y_mask)
         v = self.out_proj(h) * y_mask
         return v
 

@@ -77,6 +77,26 @@ Rebuild the ONNX files: `python scripts/export_onnx.py --checkpoint checkpoints/
 - Measured: with one reference clip it scores 0.8 points better adjusted Cantonese SER than B at the same pace, and English words 99% (B 97%); by ear the difference shows only with the actor's own dramatic
   clip. Weights came from `checkpoints_*` runs on a GPU cluster (`scripts/genkai/`); copies of the training outputs are outside the repository.
 
+## D. Set D candidate `D-labels` (archived and exported 2026-11-26; NOT deployed)
+
+Shipped epoch-14 encoder (frozen, so `text_encoder.onnx` is byte-identical to B's and C's), same-speaker x-vector swap, corrected zoengjyutgaai labels in stages 2-3
+([training-set-d.md](training-set-d.md)). Copied from winrex2 `tmp/zjg_train/runs/`; the winrex2 originals are kept.
+
+| file | bytes | sha256 |
+|---|---|---|
+| `checkpoints/d_labels/dp_lblonly_epoch018.ckpt` (`dp_lblonly/ckpt/checkpoint_epoch=018.ckpt`, the best of epochs 16-18) | 59,885,451 | `2e11bbf7ae1c6445fbda2034b8826fbf70aa4bf6633b3004d612dd6244bb019d` |
+| `checkpoints/d_labels/prosody_cfm_lblonly.pt` (`prosody_lblonly/prosody_cfm_best.pt`, + `prosody_cfm_lblonly.run.json`) | 14,532,553 | `30cc0a1db841a066c806a453271cda14d18857b4368cc0454f8d80af35ecbd58` |
+| `onnx_models_d_labels/text_encoder.onnx` | | `bc22abebe639147b33eb4d88b62c484a64d39d2a7f52b5a18a792c3a3e11f7da` |
+| `onnx_models_d_labels/flow_duration_sampler.onnx` | | `a6ad6df48f555ffb9592d6889828b571c5b44ba2bdb8f9ab849aee69561696f7` |
+| `onnx_models_d_labels/prosody_sampler.onnx` | | `425ee4e5622b4ea8efc8b53c9e4610bf7cace58e93fd7b8913fbc5b4206f9dc7` |
+| `onnx_models_d_labels/manifest.json` | | `d2a9c890888e7d16e4dba1e1a171b0581972f1a470cf11b8ad0c12659d8d6ab0` |
+| `onnx_models_d_labels/events/` | | copy of `onnx_models_zjg_full/events/` (the event sounds are decoder-side; they work with any acoustic model) |
+
+- Validation: sampler (Lightning stage-2 val loss) **1.4922** at epoch 18 (epochs 16 / 17: 1.4933 / 1.4948; set C's 1.4509 and D-swap's 1.49 are on different data / speaker input and not comparable); ProsodyCFM **0.2023**
+  (epoch 60 of 60 rerun). The ONNX graphs were checked against PyTorch at export on three sentences up to 445 tokens (largest difference 8.6e-6, the chain through rounding and ProsodyCFM 7.8e-6).
+- Not deployed: `docker/.env` still says `ONNX_MODELS_DIR=../onnx_models_zjg_full` (set C). To try D-labels: the same line with `../onnx_models_d_labels`; see the pace note below first.
+- Pace against set C, same API defaults (`LENGTH_SCALE` 1.1), 20 Cantonese sentences, seed 100+i, total audio seconds (`tmp/sanity_d_labels`): see [training-set-d.md](training-set-d.md) "Export and API sanity".
+
 ## Switching back
 
 1. **Code.** `git switch prosody-cfm` (commit or stash work on `semantic-prosody` first; its files are untracked or modified, not committed as of 2026-10-22). The `semantic-prosody` code is optional and

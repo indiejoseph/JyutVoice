@@ -41,8 +41,17 @@ def test_main_reads_and_writes_files(tmp_path):
 
 
 def test_the_checked_in_dp_template_renders_with_the_fields_the_job_script_gives():
-    out = rc.render(open(os.path.join(ROOT, "configs", "yue_en_zjg_flowdp.yaml")).read(), {"ZR": "/zr", "OUT": "/out", "EPOCHS": "3", "WORKERS": "2", "DATASETS": "    - /a\\n    - /b"})
+    out = rc.render(open(os.path.join(ROOT, "configs", "yue_en_zjg_flowdp.yaml")).read(), {"ENCODER": "/zr/ckpt/best_en/enc.ckpt", "PHONE_OVERRIDE": "null", "OUT": "/out", "EPOCHS": "3", "WORKERS": "2", "BATCH": "16", "LR": "3e-4", "SPK_OVERRIDE": "null", "EXCLUDE": "null", "DATASETS": "    - /a\\n    - /b"})
     assert "@" not in out.replace("@...@", "") and "    - /a\n    - /b\n" in out and "max_epochs: 3" in out and "dirpath: /out" in out and "init_ckpt: /zr/ckpt/best_en/" in out
+    assert "  exclude_ids: null" in out and "  phone_override: null" in out
+
+
+def test_the_dp_template_passes_drop_lists_to_the_datamodule():
+    import yaml
+
+    out = rc.render(open(os.path.join(ROOT, "configs", "yue_en_zjg_flowdp.yaml")).read(), {"ENCODER": "/zr/ckpt/best_en/enc.ckpt", "PHONE_OVERRIDE": "null", "OUT": "/out", "EPOCHS": "3", "WORKERS": "2", "BATCH": "16", "LR": "3e-4", "SPK_OVERRIDE": "null", "EXCLUDE": "[/d/drop_mce.txt, /d/drop_zjg.txt]", "DATASETS": "    - /a"})
+    line = next(x for x in out.splitlines() if x.strip().startswith("exclude_ids:"))
+    assert yaml.safe_load(line.strip())["exclude_ids"] == ["/d/drop_mce.txt", "/d/drop_zjg.txt"]
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- scripts/genkai/zjg_shards.py
@@ -71,3 +80,13 @@ def test_the_parts_of_a_four_way_split_cover_every_shard_once():
 
 def test_an_unfinished_shard_is_never_kept_even_when_filtered():
     assert zs.select(["shard_004.tmp", "shard_004"], 4, {0}) == ["shard_004"]
+
+
+def test_the_encoder_run_template_renders_with_the_fields_its_job_script_gives():
+    import yaml
+
+    out = rc.render(open(os.path.join(ROOT, "configs", "yue_en_encoder_run.yaml")).read(), {"OUT": "/o", "WORKERS": "4", "INIT": "/i.ckpt", "PHONE_OVERRIDE": "/p.json",
+                    "SPK_OVERRIDE": "/s.npz", "EXCLUDE": "[/d.txt]", "DATASETS": "    - /a\\n    - /b"})  # fmt: skip
+    assert "@" not in out.replace("@...@", "") and "    - /a\n    - /b\n" in out and "init_ckpt: /i.ckpt" in out and "dirpath: /o" in out
+    line = next(x for x in out.splitlines() if x.strip().startswith("exclude_ids:"))
+    assert yaml.safe_load(line.strip())["exclude_ids"] == ["/d.txt"]

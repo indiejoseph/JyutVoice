@@ -91,7 +91,7 @@ tts: !new:jyutvoice.models.jyutvoice_tts.JyutVoiceTTS
   freeze_encoder: true # only the duration predictor learns
   pause_bonus: !ref <pause_bonus>
   optimizer: !name:torch.optim.AdamW
-    lr: 3e-4
+    lr: @LR@  # 3e-4 at batch 16 (the shipped recipe); scaled by sqrt(batch / 16) for larger batches
     weight_decay: 0.0
   scheduler: null
   warmup_steps: 100 # Number of warmup steps for learning rate
@@ -104,12 +104,15 @@ data: !new:jyutvoice.data.text_mel_datamodule.TextMelDataModule
   # speaker_embedding_model_path: pretrained_models/campplus.onnx
   # flow_encoder_path: pretrained_models/flow_encoder.pt
   # speech_tokenizer_path: pretrained_models/speech_tokenizer_v2.onnx
-  batch_size: 16
+  batch_size: @BATCH@
   num_workers: @WORKERS@
   pin_memory: true
   dataset_valid_ratio: 0.05
   seed: 42
   load_durations: false
+  phone_override: @PHONE_OVERRIDE@  # {row id: phone string}: corrected labels (corpus: scripts/make_phone_override.py; zoengjyutgaai: scripts/build_heard_override.py); null = the rows' own
+  spk_override: @SPK_OVERRIDE@  # .npz {row id: x-vector} from scripts/build_spk_override.py (same-speaker swap / speaker mean); null = every row's own x-vector
+  exclude_ids: @EXCLUDE@  # forced-alignment drop lists (null = keep every row); applied after the train / validation split
   add_blank: !ref <add_blank>
   n_fft: !ref <n_fft>
   n_feats: !ref <n_feats>
@@ -135,7 +138,7 @@ trainer: !new:lightning.Trainer
   gradient_clip_algorithm: "norm"
 
 # Weights-only warm start (optimizer and epoch start fresh; works after adding parameters such as the BERT projection):
-init_ckpt: @ZR@/ckpt/best_en/yue_en_encoder_epoch014.ckpt
+init_ckpt: @ENCODER@  # the frozen stage-1 encoder ($ZR/ckpt/best_en/yue_en_encoder_epoch014.ckpt = the shipped one)
 init_ckpt_prefixes: [encoder., spk_embed_affine_layer.]
 # `ckpt_path: <file>` instead resumes everything, including the optimizer, and fails if the model gained parameters.
 
