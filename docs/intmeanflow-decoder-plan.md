@@ -158,3 +158,79 @@ Decided by the maintainer on 2026-11-25: (1) S1 first as the speed-only fallback
 
 Not touched by this plan: the text encoder, the duration sampler (Phase 1 is parked), the SSML and event paths (the decoder is shared and the contour channels are optional at inference, so zero contours must reproduce the model's behaviour without them: that is the
 "Zero contour = unconditional" gate and a unit test).
+
+## 7. ProsodyCFM contour head (item 3 of the 2026-11-28 plan; trained, gate passed, signed off; not wired into the API)
+
+**What exists** (committed on `semantic-prosody`; default off, so every deployed checkpoint, the ONNX export and the random stream of `decoder_h` sampling are unchanged):
+- `ProsodyCFM(contour=True, ctr_hidden=128, ctr_blocks=3, ctr_vel_blocks=2, ctr_expr_dropout=0.3)` (`jyutvoice/models/prosody_cfm.py`): a second flow, run in the same time loop as the `decoder_h` flow, on the three relative channels of section 2 in the decoder's scaled units (`CONTOUR_SCALES = (6, 1, 10)`). It sees the text encoder states (`h_text_y`, `mu_y`), the position inside the phone, the phone length, the pause frames, the position inside the clause and
+  the optional expressiveness scalar (the utterance's voiced F0 sd in semitones / 3, zero = "no target", dropped 30% of the time in training; the projection is bias-free, so zero is exactly "no target"). **The speaker vector never enters it** (a test checks that changing `g` leaves the contour sample bit-identical). Its velocity net is coupled (narrow ConvNeXt blocks at every step), so the frames of a contour are drawn together; the last conv is zero-initialised.
+- `jyutvoice/prosody/contour_head.py`: frame features from the tokens, unit conversion, `contour_for_decoder` (sample -> exactly what the S2 / S3 decoder was trained on: voiced thresholded and runs under 3 frames removed, f0 zero where unvoiced, +-12 st / +-20 dB, padding zero; `strength` 0 returns exact zeros = the decoder's "no contour"), the cache row fields and the gate statistics.
+- `scripts/train_prosody_cfm.py --contour [--ctr-only --init-from <deployed prosody_cfm.pt>] [--ctr-weight --ctr-expr-dropout --ctr-hidden --ctr-blocks --ctr-vel-blocks --resume --time-limit-s]`. `--ctr-only` freezes everything except the `ctr_*` weights and does not compute the `decoder_h` loss: the deployed model's `decoder_h` branch is then bit-identical (tested, EMA included). Rows without a contour only enter the `decoder_h` loss (masked), so a full retrain can mix them in.
+- `scripts/build_prosody_cache.py --contours`, `scripts/eval_contour_head.py` (the gate), `scripts/genkai/zjg_contour_head.sh` (job, stages A cache / B train / C gate, resumable, TL clean stop with exit code 3). Tests: `tests/test_prosody_contour_head.py` (37) and `tests/test_eval_contour_head.py` (8); whole suite except the already failing `tests/test_number_utils.py`: 1228 passed, 16 skipped.
+
+**Data join.** The prosody caches have no clip ids, and only the zoengjyutgaai rows (`zjg0..3`, 63,810 clips, 137.1 h, one narrator) have audio next to `decoder_h`; the teacher, MCE-noaudio and corpus-noaudio caches have none. The S1 contours (`$ZR/s1/ctr`, speech-dataset-final) cover other clips. So the contours are computed **while the cache is built**: `--contours` runs `build_s2_contours.contour_channels` on the audio of the same dataset row in the loader workers
+(`audio_transform`), on the row's own 50 Hz grid, and stores `ctr` (T, 3) fp16 and `ctr_sd`; no join, no id mismatch. Cost: pyworld DIO is about 18x real time per core, so 137 h = about 7.6 core-hours (about 30 min per part on a 4-core MIG slice, plus the encoder pass). Coverage to expect: every zjg row has audio, so about 100% minus clips the tracker rejects (reported per split at the end of the build; clips under 20 voiced frames keep a contour but `ctr_sd` = nan).
+Consequence: **the head is trained on one narrator's delivery**. It is voice-agnostic by construction (relative channels, no speaker input), but its range and shape are that actor's; whether other voices follow it well is an end-to-end ear question for the S2 / S3 decoder, not something the gate proves. More voices need audio rows with `decoder_h` (the MCE audio shards, 10,505 clips / 26.8 h, are on winrex2; s1ds clips would need the text front end run on them).
+
+**Cost** (CPU, 4 threads, 10 s of audio, 10 steps, measured 2026-11-28 on a machine with other load; one repeat run read 107 ms under a load spike): light coupled baseline 3.783M parameters, 37-39 ms; with the default head 4.428M (head 0.644M), about 60 ms (x1.55); a smaller head (`--ctr-hidden 96 --ctr-blocks 2 --ctr-vel-blocks 1`) 4.043M (head 0.259M), about 51 ms. The contour flow runs the same number of steps as the `decoder_h` flow; giving it fewer steps is an untested way to get some of the latency back.
+
+**Gate** (`scripts/eval_contour_head.py`, held-out rows, 3 seeds, no listening): mean over rows of sampled vs real: F0 sd ratio 0.7-1.3, voiced-fraction difference <= 0.10, frame-to-frame F0 jitter ratio <= 1.5 (the pointwise-sampler failure), energy sd and 5-95% range ratios 0.7-1.3; plus the seed spread of F0 (0 = the head ignores its noise) and the correlation of the expressiveness target with the sampled F0 sd (the scalar must do something). **Signed off by the maintainer on 2026-11-28: these limits, as listed, are the gate for this head and for any retrained one.**
+
+**Not done:** the ONNX export and `onnx_synth` / API plumbing of the contour sampling (the head is torch-only, so the production path cannot use it yet) and the decoder-side end-to-end check (S2 / S3 following a *sampled* contour on the production front end). The head must be trained with the same frozen encoder, labels and speaker overrides that built the caches the deployed `prosody_cfm.pt` was trained on (set C `full` = `$ZR/runs/prosody_full` on the 2026-10-24 caches; the set D label artifacts are on winrex2); a later switch of the acoustic model means retraining the head (hours, not days).
+
+### 7.1 Result (2026-11-28)
+
+Genkai jobs 7713306 / 7713307 (Stage A, contour caches, 100% coverage on all four zjg parts), 7713563 (Stages B and C, 27 min on one MIG slice). Trained with `--ctr-only` from set C `full` (`$ZR/runs/prosody_full/prosody_cfm_best.pt`) on `cache_zjgc0..3` (60,617 train rows, 130.3 h, 3,193 valid rows), 20 epochs, best validation 0.2490; the head has 0.644M parameters. Output: `$ZR/runs/ctr_head/{prosody_cfm_best.pt, gate.json, gate_noexpr.json}`.
+
+Gate on 300 held-out rows x 3 seeds (mean over rows, sampled / real):
+
+| statistic | real | sampled | ratio | limit | |
+|---|---|---|---|---|---|
+| F0 sd (st) | 4.54 | 4.10 | 0.90 | 0.7-1.3 | pass |
+| voiced fraction (difference) | 0.502 | 0.492 | -0.010 | <= 0.10 | pass |
+| F0 jitter (st) | 0.850 | 0.730 | 0.86 | <= 1.5 | pass |
+| energy sd (dB) | 9.39 | 9.35 | 0.99 | 0.7-1.3 | pass |
+| energy range (dB) | 26.34 | 26.20 | 0.99 | 0.7-1.3 | pass |
+
+Seed spread of F0 1.32 st (the head uses its noise); correlation of the expressiveness target with the sampled F0 sd 0.79; with the target left out the ratios are the same (F0 sd 0.90, jitter 0.86) and the seed spread 1.33 st. The mid-training gates (epochs 5 and 10, per cache) also passed on every cache (expressiveness correlation 0.62-0.79). The jitter ratio below 1 means the sampled contours are slightly smoother than real ones, the opposite of the pointwise-sampler failure the limit guards against.
+
+What this does not show: that S2 / S3 follow a sampled contour well on other voices, or that it sounds right (no listening yet); it is one narrator's delivery.
+
+## 8. Production-mu fine-tune of the students (item 2 of the 2026-11-28 plan; result negative, see 8.1)
+
+**Why.** On the production path (the API with pydips) the S1 student loses more to the teacher than the cache evaluation said (full 228-render run, D-labels: DNSMOS -0.072 at 1 step, -0.029 at 2 steps; 4-8 kHz brightness +1.1 dB on one voice). The S1 cache holds `mu` from REAL speech tokens; the service feeds the decoder the acoustic model's `mu` (predicted durations, ProsodyCFM, pydips-segmented and normalised text), a distribution the student never saw (the plan's table already said "plus our own predicted `decoder_h`"; only the real-token part was ever built). This is a hypothesis about the cause, not a measurement: the first number it gives is the S1 student's own `eval at start` on the new `pred_*` eval sources against its real-token sources.
+
+**Data (all new code, tests in `tests/test_s1_pred_cache.py`).**
+1. `scripts/build_s1_pred_cache.py inputs` (where the data lives, Genkai): text pools (hk_news clustered summaries, news = text the acoustic models never saw, 60,000 sentences of 6-60 characters after splitting at 。！？/commas and dropping links/markup; code-mixed sentences from the MCE shards, 6,896; narration from the zjg shards, 12,914; the general corpus, 4,000) and 4,000 train + 300 held-out voices (x-vectors of S1 cache clips, drawn source -> recording -> clip, English-only source left out) -> `pools.json` + `voices.npz` (`$ZR/s1/pred/inputs`). None of the 44 production-evaluation sentences is in the pools (exact and substring check).
+2. `... build` (where the production front end is: the API image, because WeTextProcessing, which turns numbers / dates / money into spoken Cantonese, is not installed on Genkai): 29,499 pairs (593 eval; eval texts held out by a hash of the text, eval pairs use held-out voices) with weights news 0.5 / mce 0.2 / zjg 0.15 / corpus 0.15 (the corpus pool is the short one), one of the two acoustic ONNX models (set C `full` and D-labels, mixed), a length scale drawn from [0.95, 1.25], the service's other acoustic settings -> `tmp/pred/stage1/stage_*.{mu.npy,meta.npz}` ((frames, 80) fp16 `mu` + text, prepared text, voice, model, scale, eval flag). Run through `docker run` of `jyutvoice-api:fasttest` with the working tree mounted read-only (`--cpus 4 --cpu-shares 128`, two builders from both ends, one sentence about 1.7 s on one core under load: about 2 h for all). Smoke check: numbers come out normalised (`2025 年 12 月 4 日` -> `兩千零二十五年 十二月 四日`), words segmented, `mu` finite.
+3. `scripts/generate_s1_teacher_mel.py` (GPU, `scripts/genkai/s1_pred_gen.sh`): the target for these `mu` is the TEACHER's own output (production sampler: 10 Euler steps, CFG 0.7, the decoder's fixed noise buffer, batch 1, mask-free attention, fp32), because nobody recorded these sentences; written as finished cache parts `pred_stage_*` with source `pred_<pool>`.
+4. `scripts/train_s1.py`: `--init-student` (fine-tune from the S1 student; the checkpoint wins on resume), `--prefix-share pred_=0.5` (half of the draws from the production-style sources, the rest from the real-token sources in their old proportions), `--hf-weight alpha` (velocity loss weight 1 + alpha on the 4-8 kHz mel bins 62-79; 0 = the old loss exactly), `scripts/precompute_s1_cache.py` `write_part` takes an explicit per-row `is_eval`, `S1Cache.spk(i)`. Job script `scripts/genkai/s1_ft.sh` (9 h, TL stop, resumable). Code for these jobs runs from `$ZR/code_pred` (a copy of `$ZR/code` plus the newer scripts, onnx_infer / onnx_synth / colloquial), so the shared tree and the running S3 jobs are untouched; the two acoustic ONNX models are at `$ZR/onnx/{d_labels,zjg_full}`.
+
+**Runs planned (not submitted until stage 2 has data):** `s1_ft_a` (HF 0: the effect of the data alone) and `s1_ft_b` (HF 1: plus the high-band weight), 8,000 steps, lr 1e-5 from `$ZR/s1/runs/s1_lr1e5/student_estimator.pt`. Judged on the production path again (a fresh throwaway container with the new student, `tmp/fasttest/run_api_test.py` with `TAG`/`ONLY_FAST`, the 38 x 6 set, the same gates), not on the cache eval alone.
+
+**Item 3 status (the fork's work, section 7):** trained and gated, see 7.1. Decisions taken by default: base model = set C `full` (the deployed one; a move to set D needs the head retrained), training voices = the zoengjyutgaai narrator only (MCE audio is on winrex2, down); the gate limits were signed off on 2026-11-28.
+
+### 8.1 Result (2026-11-28): the production-mu fine-tune does not close the gap
+
+**Data.** Stage 1 = 29,432 (text, x-vector) pairs through the real front end and the acoustic ONNX model (58.7 h; pred_news 14,997, pred_mce 6,000, pred_zjg 4,500, pred_corpus 3,935; 593 eval clips); stage 2 = the 10-step teacher's mel for each `mu`, written as `pred_stage_*` parts (generation was sharded, `generate_s1_teacher_mel.py --shard k/n`, 4 jobs of ~55 min instead of one of 3.8 h). Fine-tunes: `s1_ft_a` (HF 0) and `s1_ft_b` (HF 1), 8,000 steps each, ~2 h.
+
+**Before training the hypothesis was already weak.** The S1 student's mel L1 to the teacher on the `pred_*` eval sources (1-step 0.139-0.190, mean 0.173; 2-step mean 0.152) lies inside the range of the real-token sources (1-step 0.155-0.210). The 4-8 kHz bias of the 2-step student is 0.41 dB on `pred_*` against ~0.4 dB on the real sources. The student is not visibly worse on the acoustic model's own output.
+
+**After training** (cache eval, mean over sources, 1-step / 2-step L1): start 0.173 / 0.152, `s1_ft_a` 0.176 / 0.153, `s1_ft_b` 0.177 / 0.152; the `pred_*` sources got slightly worse (pred_zjg 1-step 0.162 -> 0.172). `s1_ft_b` removed most of the 4-8 kHz bias in the cache eval (2-step mean 0.41 -> 0.15 dB); `s1_ft_a` left it (0.40).
+
+**Production path** (API test container, D-labels, 38 sentences x 6 voices, vs the same renders of cfm10; paired bootstrap for the change against the current S1 student):
+
+| | DNSMOS vs cfm10 | change vs current S1 (95% CI) | worst-voice 4-8 kHz | level vs cfm10 |
+|---|---|---|---|---|
+| current S1, 1-step | -0.072 | | +1.10 dB | -0.14 dB |
+| `ft_a`, 1-step | -0.055 | +0.018 [+0.002, +0.034] | -1.38 dB | -0.85 dB |
+| `ft_b`, 1-step | -0.061 | +0.012 [-0.005, +0.027] | -1.51 dB | -0.91 dB |
+| current S1, 2-step | -0.029 | | +1.03 dB | +0.25 dB |
+| `ft_a`, 2-step | -0.031 | -0.002 [-0.017, +0.013] | -0.84 dB | -0.51 dB |
+| `ft_b`, 2-step | -0.026 | +0.003 [-0.013, +0.019] | -1.13 dB | -0.61 dB |
+
+CER and timbre are unchanged (all pass). The speed gate fails in this run only because both containers rendered at the same time (decoder time 1.4-1.6 s against 0.76-0.88 s alone); the architecture is the same.
+
+**Verdict.** Production-style `mu` is not the cause of the DNSMOS gap: the 2-step student does not change (CI contains 0), the 1-step student gains at most +0.018 and still fails the -0.05 gate. Both fine-tunes make the audio darker (the worst voice goes from +1.1 dB to -1.1 .. -1.5 dB) and 0.5-0.9 dB quieter than the teacher, which fails the level gate that the current student passes. Neither replaces the current S1 student; the 2-step student stays the default. The high-band weight (`HF 1`) did what it was built for in the cache eval but over-corrects on the audio. If the gap is to be closed, the cause is still open; untested candidates are the vocoder step (HiFT sees a slightly different mel), the evaluation text mix, and a loss on the vocoded signal. More data of this kind is unlikely to do it (two arms, 8,000 steps each, no gain).
+
+Files: `tmp/fasttest/out_ft_{a,b}/` (renders, `dnsmos.json`, `asr.json`), `tmp/fasttest/score_out_ft_{a,b}.txt`, `tmp/pred/ft_{a,b}_evals.txt`; Genkai `$ZR/s1/runs/s1_ft_{a,b}/student_estimator.pt`.

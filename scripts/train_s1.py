@@ -104,6 +104,32 @@ def lr_at(step, total, base, warmup, min_frac):
     return base * (min_frac + (1.0 - min_frac) * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
 
+HF_FIRST_BIN = 62  # mel bins 62-79 of 80 = 4-8 kHz (the same band as the evaluation's `hf4`)
+
+
+def channel_weights(alpha, n=80, first=None):
+    """Per mel-bin weights of the velocity loss: 1 everywhere, 1 + alpha on the 4-8 kHz bins (alpha 0 = the plain loss). `first` = the first boosted bin (62 of 80; scaled for another `n`)."""
+    w = torch.ones(n)
+    w[(HF_FIRST_BIN * n // 80 if first is None else first):] += alpha
+    return w
+
+
+def masked_velocity_loss(pred, target, mask, weights):
+    """Masked MSE over frames, averaged over the mel bins with `weights` (B, C, T) pred / target, (B, 1, T) mask, (C,) weights: equals the plain
+    `sum(sq * mask) / (sum(mask) * C)` when the weights are all 1."""
+    w = weights.to(pred.device, pred.dtype).view(1, -1, 1)
+    sq = (pred.float() - target) ** 2 * mask * w
+    return sq.sum() / (mask.sum() * w.sum())
+
+
+def load_init_student(estimator, path):
+    """Strict load of a student estimator state dict (`student_estimator.pt` of an earlier run) as the starting point of a fine-tune. Returns the number of tensors."""
+    state = torch.load(path, map_location="cpu")
+    state = state["student"] if isinstance(state, dict) and "student" in state else state
+    estimator.load_state_dict(state)
+    return len(state)
+
+
 def superbatch_rng(seed, index):
     """Generators for one super-batch that depend on (seed, index) only: (python random, torch CPU generator, numpy RandomState)."""
     s = seed * 1_000_003 + index
@@ -144,6 +170,7 @@ def train_loop(teacher, student, affine, cache, sampler, a, device, resume=False
     G, bs, total = max(1, a.group_steps), a.bs, a.total_steps
     save_every = max(1, a.ckpt_every // G) if a.ckpt_every else 0
     student.train()
+    hf_alpha = float(getattr(a, "hf_weight", 0.0) or 0.0)
     losses, t_teacher, t_student, t0 = [], 0.0, 0.0, time.time()
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -187,8 +214,7 @@ def train_loop(teacher, student, affine, cache, sampler, a, device, resume=False
                 g_["lr"] = lr_at(step, total, a.lr, a.warmup, a.min_lr_frac)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=a.amp):
                 pred = student(z_t, mask_b, mu_b, t_b, c, cond, r=r_b)
-            sq = (pred.float() - target) ** 2 * mask_b
-            loss = sq.sum() / (mask_b.sum() * pred.shape[1])
+            loss = masked_velocity_loss(pred, target, mask_b, channel_weights(hf_alpha, pred.shape[1]))
             opt.zero_grad(set_to_none=True)
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
@@ -235,6 +261,19 @@ def evaluate_by_source(teacher_full, student_full, affine, rows_by_source, frame
     return res
 
 
+def prefix_share(sources, p, prefix, share):
+    """Source probabilities `p` (aligned with `sources`) with the sources whose name starts with `prefix` rescaled to a total of `share` and the others to 1 - share (the proportions inside each
+    group stay). No change when `share` is None or when every / no source matches."""
+    p = np.asarray(p, dtype=np.float64)
+    hit = np.array([str(s).startswith(prefix) for s in sources])
+    if share is None or hit.all() or not hit.any():
+        return p
+    q = p.copy()
+    q[hit] = p[hit] / p[hit].sum() * share
+    q[~hit] = p[~hit] / p[~hit].sum() * (1.0 - share)
+    return q
+
+
 def parse_weights(text):
     return {k: float(v) for k, v in (x.split("=") for x in text.split(","))} if text else None
 
@@ -258,6 +297,9 @@ def main():
     ap.add_argument("--eval-every", type=int, default=0, help="0 = only at the start and the end of each invocation")
     ap.add_argument("--n-eval-per-source", type=int, default=8)
     ap.add_argument("--log-every", type=int, default=50)
+    ap.add_argument("--init-student", default=None, help="student_estimator.pt of an earlier run: start from it instead of the teacher + identity mixer (a fine-tune; --resume wins when a checkpoint exists)")
+    ap.add_argument("--prefix-share", default=None, help="e.g. pred_=0.5: the sources whose name starts with `pred_` get 50%% of the draws, the others the rest (proportions inside each group kept)")
+    ap.add_argument("--hf-weight", type=float, default=0.0, help="extra weight alpha on the 4-8 kHz mel bins of the velocity loss (1 + alpha there; 0 = the plain loss)")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--time-limit-s", type=float, default=0, help="stop cleanly (checkpoint, exit code 3) after this many seconds; 0 = no limit")
     ap.add_argument("--device", default="cuda")
@@ -276,9 +318,14 @@ def main():
     cache = pc.S1Cache(a.cache)
     print(f"cache: {cache.n_clips} clips, {cache.hours:.1f} h, {len(cache.train_idx)} train / {len(cache.eval_idx)} eval, {cache.excluded} excluded; sources {sorted(set(cache.source))}", flush=True)
     sampler = HierarchicalSampler(cache.ids, cache.source, cache.train_idx, a.source_temp, a.source_weights)
+    if a.prefix_share:
+        pre, share = a.prefix_share.split("=")
+        sampler.p = prefix_share(sampler.sources, sampler.p, pre, float(share))
     print("source probabilities:", {s: round(float(p), 3) for s, p in zip(sampler.sources, sampler.p)}, flush=True)
     teacher_full, student_full, affine = dm.build_models(dev, a.pretrained)
     rows = eval_rows(cache, a.n_eval_per_source, a.frames)
+    if a.init_student and not (a.resume and os.path.exists(a.ckpt_path)):
+        print(f"init student from {a.init_student}: {load_init_student(student_full.estimator, a.init_student)} tensors", flush=True)
 
     def do_eval(tag):
         student_full.estimator.eval()

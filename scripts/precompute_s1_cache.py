@@ -49,7 +49,7 @@ def row_to_arrays(row, min_frames, mel_fn):
 
 
 def write_part(prefix, rows, eval_mod=50):
-    """rows: dicts from `row_to_arrays` plus id, source, duration, lang. Returns False (and writes nothing) when the part already exists."""
+    """rows: dicts from `row_to_arrays` plus id, source, duration, lang (and optionally `is_eval`: an explicit split flag; without it the split is the hash of the id). Returns False (and writes nothing) when the part already exists."""
     if os.path.exists(prefix + ".meta.npz"):
         return False
     mel = np.concatenate([r["mel"] for r in rows]) if rows else np.zeros((0, 80), np.float16)
@@ -60,7 +60,7 @@ def write_part(prefix, rows, eval_mod=50):
     meta = dict(lens=np.array([r["mel"].shape[0] for r in rows], dtype=np.int32), ids=np.array([str(r["id"]) for r in rows], dtype=object),
                 source=np.array([str(r.get("source", "")) for r in rows], dtype=object), lang=np.array([str(r.get("lang", "")) for r in rows], dtype=object),
                 duration=np.array([float(r.get("duration") or 0.0) for r in rows], dtype=np.float32), spk=np.stack([r["spk"] for r in rows]) if rows else np.zeros((0, 192), np.float32),
-                is_eval=np.array([is_eval(r["id"], eval_mod) for r in rows], dtype=np.uint8))
+                is_eval=np.array([bool(r["is_eval"]) if r.get("is_eval") is not None else is_eval(r["id"], eval_mod) for r in rows], dtype=np.uint8))
     np.savez(f"{prefix}.meta.tmp.npz", **meta)  # allow_pickle is needed to read the object arrays back; the cache is ours
     os.replace(f"{prefix}.meta.tmp.npz", f"{prefix}.meta.npz")
     return True
@@ -112,6 +112,11 @@ class S1Cache:
             while len(self._open) > self.max_open:
                 self._open.popitem(last=False)  # dropped mmaps close once nothing references the arrays handed out
         return self._open[pi]
+
+    def spk(self, i):
+        """The unit x-vector of clip `i` (no mel / mu array is mapped)."""
+        pi, _, _, j = self.index[i]
+        return self.parts[pi]["spk"][j]
 
     def clip(self, i):
         pi, start, n, j = self.index[i]
