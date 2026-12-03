@@ -21,10 +21,31 @@ depends on context. This module corrects the cases below. Each fires only when t
  10. 爭: zaang1 (the spoken verb "compete / quarrel / owe", 爭啲 "nearly") unless it is part of a written word in LITERARY_ZANG (競爭 爭取 戰爭 ...).
     A character rule, not a word entry: the segmenter glues aspect markers on (爭緊, 爭咗) and sometimes the object before it (人爭).
 11. 長 = "head, elder, to grow" (zoeng2) against "long" (coeng4). ToJyutping reads titles it has no entry for (廠長 組長 館長 縣長 團長 ...) and the words 長兄
-    長高 長得 長滿 with coeng4, and a 長 that pydips cut off its neighbour (佢係長女 -> 長 | 女, 小朋友長高咗 -> 長 | 高咗) has no context at all. Three rules: (a) a
-    word whose 長 stands after a unit in TITLE_UNITS and ends the word (or is followed only by 們): zoeng2; (b) a lone 長 word before one of ZOENG2_NEXT
-    (`^長[官子老女孫輩者幼進高大出滿兄]`): zoeng2; (c) the word entries in TOKENS. The true "long" words (長短 長洲 長途 長期 擅長 最長 好長 ...) are not touched, and neither
-    are titles ToJyutping already reads zoeng2 (校長 市長 局長 ...): each rule fires only on the coeng4 it was written to correct.
+    長高 長得 長滿 with coeng4, and a 長 that pydips cut off its neighbour (佢係長女 -> 長 | 女, 小朋友長高咗 -> 長 | 高咗) has no context at all. Rules: (a) a 長
+    that ends its word (or is followed only by 們) after a unit in TITLE_UNITS: zoeng2. pydips also cuts titles in two (艙 | 長, 農場 | 長), the same way as
+    "the ... is long" (呢條艇 | 長 | 五米), so a 長 cut off its unit is a title only at the end of the clause or before one of PERSON_NEXT (艙長話, 幫長好惡);
+    (b) a lone 長 word before one of ZOENG2_NEXT (`^長[官子老女孫輩者幼進高大出滿兄]`): zoeng2; (c) the word entries in TOKENS. 所長 is also "what someone is good
+    at" (各有所長, 發揮所長), so it is a title only at the start of a clause (我哋所長 ... too), after an institute in INSTITUTES (研究所長) or after a word matched by
+    SUO_TITLE_BEFORE (副所長, 研究所所長, 呢位所長, 同所長). The true "long" words (長短 長洲 長途 長期 擅長 最長 好長 ...) are not touched, and neither are titles
+    ToJyutping already reads zoeng2 (校長 市長 局長 ...): each rule fires only on the coeng4 it was written to correct.
+12. 太 = "Mrs": the changed tone taai2 (ToJyutping: taai3, "too") when it ends a segmented word and follows a surname there (陳太 查太 歐陽太; SURNAMES, COMPOUND_SURNAMES).
+    猶太 亞太 老太 師太 太太 are not surnames + 太, and 阿太 闊太 are already read taai2. pydips glues the adverb onto 高 and 何 (高太貴, 相煎何太急):
+    TOO_AFTER keeps those taai3. When the surname is typed Jyutping (a <phoneme> tag) there is no word to look at: see opens_with_title.
+13. 會 "meeting": wui2 where it is a word on its own (ToJyutping: wui5, "will") and the clause before it ends with the verb 開 "to hold": 開 | 會, 開緊 | 會,
+    開咗 | 個 | 會, 開咗三個鐘會 (MEETING_VERB; 開 must start its word, so not 打開 公開 離開). Before 自動 or 令到 (WILL_NEXT: 部機一開會自動熄) it is "will"
+    and stays wui5. In speech-dataset-final the speakers say wui2 for 96% of 1,017 cases of 開會. Not covered: a device switched on, named before 開
+    (盞燈開咗會好光 reads wui2), and the noun without 開 (我有個會 stays wui5).
+14. 會 "club or organisation": wui2 (ToJyutping: wui5) where a segmented word has 會 on the end of 體育會 or one of CLUB_NAMES (校友會 青年會 基金會 遊艇會
+    獅子會 足球總會), in 家長教師會 however it is cut, and in a 球會 that pydips cut in two (個 | 球 | 會; the word 球會 is already wui2). In speech-dataset-final
+    the speakers say wui2 for 87-100% of each name. pydips mostly cuts the name apart where 會 is "will" (呢啲基金 | 會 | 蝕, 地球 | 會), and those stay wui5,
+    as does any of these but 體育會 and 家長教師會 before WILL_NEXT. When it glues them anyway, NOT_A_CLUB keeps "will": the Exchange Fund (外匯基金會採取), a fund
+    counted with 隻 (呢隻基金會升), 踢 足球總會 "playing football always". Not covered: a name that pydips cuts apart (我哋嘅校友 | 會) stays wui5, and other
+    "will" uses it glues (廣大青年會支持) read wui2.
+15. 蝕 "to lose (money), to lose out, to wear away": sit6 (蝕錢 蝕咗 蝕晒 好蝕 虧蝕), where ToJyutping reads the literary sik6. sik6 stays in the written words
+    for erosion in LITERARY_SIK (侵蝕 腐蝕 蛀蝕 蝕刻) and for an eclipse (ECLIPSE: 日蝕 月全蝕, where the 日 / 月 does not end a time such as 今日 or 個月, and
+    what only a loss can take, LOSS_NEXT, does not follow).
+16. 嗎, the question particle (你係學生嗎, 好嗎, 咁我哋仲可以返屋企嗎): maa3 (ToJyutping: maa1, the reading inside 嗎啡 "morphine"; pycantonese reads the character on its own
+    maa5; the maintainer chose maa3, the spoken question-particle tone, 2026-12-03). Every 嗎 is changed except one before 啡 (嗎啡, 嗎啡針), however the segmenter cuts it.
 """
 import re
 
@@ -37,9 +58,27 @@ TOKENS = {
     "行長": ["hong4", "zoeng2"], "行長們": ["hong4", "zoeng2", "mun4"],
     # 長 = head / to grow (zoeng2), read coeng4 by ToJyutping
     "長兄": ["zoeng2", "hing1"], "長高": ["zoeng2", "gou1"], "長得": ["zoeng2", "dak1"], "長滿": ["zoeng2", "mun5"], "場長": ["coeng4", "zoeng2"],
+    # Hong Kong place names where ToJyutping's word entry disagrees with Wiktionary + pycantonese (2026-11-30 check of Category:zh:Places_in_Hong_Kong, 6/202)
+    "小瀝源": ["siu2", "lik1", "jyun4"], "東平洲": ["dung1", "ping4", "zau1"], "汀九": ["ding1", "gau2"], "汀角": ["ding1", "gok3"],
+    "馬頭涌": ["maa5", "tau4", "cung1"], "鯉魚門": ["lei5", "jyu4", "mun4"],
+    # changed tone (變音 tong4 -> tong2) in the familiar proper noun; both dicts give the underlying tong4
+    "位元堂": ["wai6", "jyun4", "tong2"],
+    # 薑糖 tong4 -> tong2 (user ear 2026-11-30); 糖水 落糖 血糖 冰糖 keep tong4, formal terms
+    # (糖尿病 糖廠 ...) are not listed.
+    "薑糖": ["goeng1", "tong2"],
 }
-# 長 as "head": the unit before it in a title (廠長 艦長 組長 館長 區長 縣長 室長 團長 營長 連長 旅長 軍長 鎮長 鄉長 庭長 台長 臺長 艇長 族長 園長) ...
-TITLE_UNITS = set("廠艦組館區縣室團營連旅軍鎮鄉庭台臺艇族園")
+# 長 as "head": the unit before it in a title (廠長 艦長 組長 館長 區長 縣長 室長 團長 營長 連長 旅長 軍長 鎮長 鄉長 庭長 台長 臺長 艇長 族長 園長 場長 艙長 倉長 堂長 幫長) ...
+TITLE_UNITS = set("廠艦組館區縣室團營連旅軍鎮鄉庭台臺艇族園場艙倉堂幫")
+# ... what follows such a title when the segmenter has cut it off its unit: something a person does or is called with, never a length (長五米, 長約, 長到睇唔到尾) ...
+PERSON_NEXT = (
+    "話", "叫", "問下", "問咗", "問我", "問你", "問佢", "講", "帶", "要求", "會", "想", "請", "俾", "畀", "知", "返", "嚟", "親", "受", "落", "喺", "同我", "同你", "同佢", "呢", "啦", "呀", "喇", "嘅", "今",
+    "好惡", "好好", "好忙", "好嚴", "唔喺", "唔係度", "唔畀", "唔俾", "唔知", "唔准", "唔肯", "唔會", "到咗", "到喇", "到未", "到場", "過嚟",
+    "有事", "有個", "有冇", "決定", "表示", "指示", "宣布", "先生", "小姐",
+)
+# ... 所長 (the head of an institute, against "what someone is good at"): the text before the 所 at the start of a clause or after these words ...
+SUO_TITLE_BEFORE = re.compile(r"(?:^|[所副前任位個叫搵]|(?<![不唔相共])同)$")
+SUO_PRONOUN = re.compile(r"[我你佢]哋")  # 我哋所長 好好人, when the clause goes on (發揮我哋所長 is "what we are good at")
+INSTITUTES = ("研究所", "事務所", "派出所", "診療所", "交易所", "招待所", "衛生所", "看守所", "拘留所", "收容所", "托兒所", "療養所", "懲教所")
 # ... and the characters a lone 長 (cut off by the segmenter) is "head / elder / to grow" before: 長官 長子 長老 長女 長孫 長輩 長者 長幼 長進 長高 長大 長出 長滿 長兄
 ZOENG2_NEXT = set("官子老女孫輩者幼進高大出滿兄")
 LITERARY_WU = {
@@ -123,6 +162,85 @@ def _han(c):
     return c if c and _HAN.match(c) else "#"
 
 
+def _chief(chars, i, word, k):
+    """Is the 長 at chars[i] (position k of its word) a title: the head of the unit before it?"""
+    if not i or word[k + 1:] not in ("", "們"):
+        return False
+    after = "".join(chars[i + 1:]).removeprefix("們")
+    person = k > 0 or not after[:1].isalnum() or after.startswith(PERSON_NEXT)  # k == 0: cut off its unit by the segmenter
+    if chars[i - 1] != "所":
+        return person and chars[i - 1] in TITLE_UNITS
+    before = "".join(chars[:i - 1])
+    named = SUO_TITLE_BEFORE.search(before) or (before + "所").endswith(INSTITUTES) or (SUO_PRONOUN.fullmatch(before) and i + 1 < len(chars))
+    return person and bool(named)
+
+
+# 太 "Mrs": Hong Kong surnames (left out: characters that are mostly ordinary words before 太, such as 老 師 平 全 常 向 安) ...
+SURNAMES = set(
+    "陳李張黃何王林梁劉吳鄭蔡葉楊周徐朱郭馬胡高曾鄧蕭許馮趙袁潘余鍾鐘譚盧鄺羅蘇廖方蔣沈韋姚江黎呂魏邱邵鄒熊孟秦白龍段雷錢湯尹易武喬賀賴龔文區歐岑麥莫霍容關冼甄鮑柯翁阮殷嚴單查仇任伍翟彭田丘凌卓古倪莊董程薛閻康汪施洪邢"
+    "房詹樊紀舒項祝梅童柳辛左卜盛符車官艾苗俞毛姜崔陸金石韓唐曹傅宋戴范賈夏付史顧侯佘湛駱簡練繆藍路聶耿焦寧甘厲戚祁鄔郝覃植巫鞠談吉裴賓池雲于謝孫衛蒙溫葛尤孔屈游"
+)
+COMPOUND_SURNAMES = ("歐陽", "司徒")
+# ... and what follows 太 when it is "too" glued onto the surname by the segmenter
+TOO_AFTER = {"高": set("多貴"), "何": set("急過")}
+
+
+def _title(word, after):
+    """Is the 太 that ends `word` the title: a surname before it in the same word, and not the "too" of 高太貴?"""
+    name = word[:-1]
+    return (name[-1:] in SURNAMES or name.endswith(COMPOUND_SURNAMES)) and after not in TOO_AFTER.get(name[-1:], set())
+
+
+def opens_with_title(text):
+    """`text` is segmented text that directly follows typed Jyutping (a <phoneme> tag hides the surname from `apply`): does it open with a 太 on its own, at the
+    end of its clause? That 太 is the title (taai2)."""
+    words = text.split()
+    return COLLOQUIAL_READINGS and words[:1] == ["太"] and not "".join(words[1:2])[:1].isalnum()
+
+
+# 會 "meeting": 開 with what can stand between it and its object (aspect, how long, which one, how many) ...
+MEETING_VERB = re.compile(r"開(?:唔開|緊|完|咗|過|住|下|埋|晒)?(?:成日|成晚|好耐)?(?:乜嘢|乜|咩)?(?:呢|嗰)?(?:[一二兩三四五六七八九十幾半成]*(?:個鐘頭?|個|次|場))?$")
+# ... and what follows 會 when it is "will" after all
+WILL_NEXT = ("自動", "令到")
+# 會 "club or organisation": the names ToJyutping reads wui5 (besides 體育會 and 家長教師會) ...
+CLUB_NAMES = ("校友會", "青年會", "基金會", "遊艇會", "獅子會", "足球總會")
+# ... and what stands before a name when its letters are something else followed by "will"
+NOT_A_CLUB = {"基金會": ("外匯", "隻"), "足球總會": ("踢", "打", "睇", "玩")}
+
+
+def _meeting(chars, i, off):
+    """Is the 會 at chars[i] the object of 開 "to hold"? `off`: the position of each character in its word."""
+    held = MEETING_VERB.search("".join(chars[:i]))
+    return bool(held) and off[held.start()] == 0 and not "".join(chars[i + 1:]).startswith(WILL_NEXT)
+
+
+def _club(chars, i, tok, off):
+    """Is the 會 at chars[i] a club or organisation?"""
+    held, said, will = tok[i][:off[i] + 1], "".join(chars[:i + 1]), "".join(chars[i + 1:]).startswith(WILL_NEXT)
+    if held.endswith("體育會") or (said.endswith("家長教師會") and not will):
+        return True
+    for name in CLUB_NAMES:
+        if held.endswith(name):
+            return not (will or said.removesuffix(name).endswith(NOT_A_CLUB.get(name, ())))
+    return tok[i] == "會" and i > 0 and tok[i - 1] == "球" and not will
+
+
+# 蝕 stays sik6 in the written words for erosion ...
+LITERARY_SIK = ("侵蝕", "腐蝕", "剝蝕", "海蝕", "風蝕", "水蝕", "溶蝕", "沖蝕", "浸蝕", "銹蝕", "鏽蝕", "蛀蝕", "蠶蝕", "酸蝕", "蝕刻", "蝕骨", "白蝕", "刻蝕", "消蝕", "殘蝕")
+# ... and in an eclipse: the text before the 蝕 ends in a 日 / 月 that is not the end of a time (今日 星期日 日日 個月 十二月 本月) ...
+ECLIPSE = re.compile(r"(?:(?<![今尋琴聽昨明每日一二兩三四五六七八九十幾嗰呢成翌當前後半第期拜假節平整])日|(?<![個每月一二三四五六七八九十正本上下當近前後年半第幾整])月)[全偏環]?$")
+# ... that is not followed by what only a loss can take (我生日蝕咗錢)
+LOSS_NEXT = ("咗", "晒", "緊", "錢", "底", "讓")
+
+
+def _literary_sik(chars, i):
+    """Is the 蝕 at chars[i] the written word for erosion or an eclipse?"""
+    said = "".join(chars)
+    if any(said.startswith(w, i - w.index("蝕")) for w in LITERARY_SIK):  # (a start of -1 leaves one character: no match)
+        return True
+    return bool(ECLIPSE.search(said[:i])) and not said[i + 1:].startswith(LOSS_NEXT)
+
+
 def apply(words, per_word):
     """words: segmented words of one clause; per_word: [[syllable per character] per word] (ToJyutping readings).
     -> the same structure with colloquial readings."""
@@ -132,6 +250,15 @@ def apply(words, per_word):
     for k, w in enumerate(words):
         if w in TOKENS and len(TOKENS[w]) == len(w):
             out[k] = list(TOKENS[w])
+        # bank president with a prefix (副行長, 分行行長, 總行行長 ...): ToJyutping reads the
+        # suffix 行長 haang4 coeng4 in every probe; fix it to hong4 zoeng2, leave earlier
+        # characters (分行's hong2, 銀行's hong4) alone. Fires only on the readings it corrects.
+        elif w.endswith("行長") or w.endswith("行長們"):
+            j = len(w) - (3 if w.endswith("行長們") else 2)  # position of 行
+            if out[k][j] == "haang4":
+                out[k][j] = "hong4"
+            if out[k][j + 1] == "coeng4":
+                out[k][j + 1] = "zoeng2"
     chars, flat = list("".join(words)), [x for o in out for x in o]
     tok = [w for w in words for _ in w]  # the segmented word each character belongs to
     off = [k for w in words for k in range(len(w))]  # the position of each character in its word
@@ -164,9 +291,17 @@ def apply(words, per_word):
             flat[i] = "zaang1"
         elif ch == "長" and cur == "coeng4" and (
             (tok[i] == "長" and n in ZOENG2_NEXT)  # 長 | 女: cut off by the segmenter
-            or (off[i] >= 1 and tok[i][off[i] - 1] in TITLE_UNITS and tok[i][off[i] + 1:] in ("", "們"))  # 廠長, 副組長, 組長們
+            or _chief(chars, i, tok[i], off[i])  # 廠長, 副組長, 組長們, 艙 | 長, 研究所長
         ):
             flat[i] = "zoeng2"
+        elif ch == "太" and cur == "taai3" and off[i] == len(tok[i]) - 1 and _title(tok[i], chars[i + 1] if i + 1 < len(chars) else ""):
+            flat[i] = "taai2"
+        elif ch == "會" and cur == "wui5" and ((tok[i] == "會" and _meeting(chars, i, off)) or _club(chars, i, tok, off)):
+            flat[i] = "wui2"
+        elif ch == "蝕" and cur == "sik6" and not _literary_sik(chars, i):
+            flat[i] = "sit6"
+        elif ch == "嗎" and cur == "maa1" and n != "啡":  # the question particle (maa3); maa1 is the 嗎 of 嗎啡 "morphine"
+            flat[i] = "maa3"
         elif ch == "六" and cur == "luk1":  # ToJyutping's words 二六 / 四六 (so 二零二六年); 六 is luk6 in every dictionary and in speech
             flat[i] = "luk6"
         else:
