@@ -15,7 +15,7 @@ depends on context. This module corrects the cases below. Each fires only when t
  5. 正 as "great" (好正, 撚正): zeng3.
  6. 咪: mai5 ("don't") before an imperative continuation (咪傻, 咪話), otherwise mai6 ("then").
  7. 到 after 睇 見 聽 搵 ...: dou2 ("managed to see/find"), unless a degree/time word follows ("until"); 呢到 / 嗰到 (typos of 呢度 / 嗰度): dou6.
- 8. CONTEXT_RULES: rules learned from HKCanCor for 下 到 返 樣 重 年 轉 位 使 坐 (previous/next character context, purity >= 90%,
+ 8. CONTEXT_RULES: rules learned from HKCanCor for 下 到 樣 重 年 轉 位 使 坐 (返 has its own rule, 17) (previous/next character context, purity >= 90%,
     held-out accuracy of the rule set on HKCanCor utterances: 96.5% -> 97.8% of character positions, 98% of the overrides correct).
  9. 六: luk6 where ToJyutping gives luk1 (it does inside the words 二六 and 四六, so in years such as 二零二六年 and 一九四六年; no other context of 六 differs from luk6).
  10. 爭: zaang1 (the spoken verb "compete / quarrel / owe", 爭啲 "nearly") unless it is part of a written word in LITERARY_ZANG (競爭 爭取 戰爭 ...).
@@ -46,6 +46,16 @@ depends on context. This module corrects the cases below. Each fires only when t
     what only a loss can take, LOSS_NEXT, does not follow).
 16. 嗎, the question particle (你係學生嗎, 好嗎, 咁我哋仲可以返屋企嗎): maa3 (ToJyutping: maa1, the reading inside 嗎啡 "morphine"; pycantonese reads the character on its own
     maa5; the maintainer chose maa3, the spoken question-particle tone, 2026-12-03). Every 嗎 is changed except one before 啡 (嗎啡, 嗎啡針), however the segmenter cuts it.
+17. 返: faan1 everywhere ("go back" 返屋企 返工, and after a verb: 提供返 畀返 睇返 攞返), faan2 only inside a literary word of LITERARY_FAAN (返回 往返 重返 遣返 返航
+    返老還童 返射 返影 返港 返國 返家 ...; not 返港島 返國內), matched on the characters of the clause, so a word the segmenter cut apart (返 | 航) still counts (maintainer, 2026-12-03). ToJyutping reads
+    faan2 in every word that glues 返 to a verb (提供返, 畀返); the lone word 返 is faan1 in TOKENS. Note: run22's heard tone in
+    speech-dataset-final follows ToJyutping (睇返 / 講返 / 畀返 heard faan2 in 86-95%), which may be the recogniser repeating its training labels; HKCanCor's manual
+    transcription has faan1 after verbs (講返).
+18. 鋪 = "shop" (店鋪 商鋪 鋪頭 鋪位 間鋪 F鋪): pou3, as its variant 舖 is read, and pou2 in the shop names of POU2_SHOPS (當鋪 金鋪 雜貨鋪, as ToJyutping reads
+    當舖 金舖 雜貨舖); ToJyutping reads every 鋪 pou1. pou1 stays for "to spread, to pave" and bedding: a 鋪 starting one of POU1_AFTER (鋪路 鋪設 鋪排 鋪天蓋地 鋪平 鋪滿
+    鋪咗 ...) or ending one of POU1_BEFORE (床鋪 被鋪 臥鋪 打地鋪 平鋪 一鋪), across segmentation cuts (maintainer: 三樓F鋪 is pou3, 2026-12-03). In speech-dataset-final
+    run22 hears the shop words pou3 (店鋪 77%, 商鋪 82%, 鋪頭 63-71%, 鋪位 73%), the spread / bedding words pou1 (鋪路 75%, 鋪設 85%, 鋪排 92%, 床鋪 97%, 被鋪 85%,
+    一鋪 79%) and 當舖 / 金舖 / 雜貨舖 pou2 (83-100%); pou3 is against ToJyutping's pou1, so the recogniser is not just repeating it.
 """
 import re
 
@@ -100,6 +110,20 @@ LITERARY_ZANG = {
     "爭取", "競爭", "戰爭", "爭議", "爭論", "紛爭", "爭奪", "爭執", "鬥爭", "抗爭", "爭辯", "爭端", "爭霸", "爭鳴", "爭先", "力爭", "爭光", "爭吵",
     "爭拗", "相爭", "爭相", "爭雄", "爭權", "爭產", "論爭", "爭勝", "爭持", "爭分", "爭艷", "爭妍", "黨爭", "政爭", "爭奇", "爭戰", "爭氣", "息爭", "爭寵",
 }
+# 返 words read faan2 (rule 17); everything else is faan1
+LITERARY_FAAN = (
+    "返回", "往返", "重返", "遣返", "折返", "返航", "返程", "返還", "返抵", "返射", "返影", "返照", "返祖", "返老還童", "返璞歸真",
+    "流連忘返", "樂而忘返", "一去不返", "去而復返", "迴光返照", "回光返照",
+    "返港", "返國", "返家",  # "return to Hong Kong / home country / home" (maintainer, 2026-12-03)
+)
+FAAN1_EXCEPT = ("返港島", "返國內")  # everyday "go back to Hong Kong Island / the Mainland": faan1 although they start with 返港 / 返國
+# 鋪 (rule 18): pou1 when it starts one of POU1_AFTER or ends one of POU1_BEFORE; pou2 inside POU2_SHOPS; otherwise pou3 ("shop")
+POU1_AFTER = (
+    "鋪路", "鋪設", "鋪排", "鋪陳", "鋪平", "鋪滿", "鋪墊", "鋪列", "鋪張", "鋪天", "鋪蓋", "鋪上", "鋪喺", "鋪落", "鋪咗", "鋪緊", "鋪埋", "鋪晒", "鋪返",
+    "鋪住", "鋪過", "鋪磚", "鋪瓷磚", "鋪草", "鋪沙", "鋪石", "鋪軌", "鋪橋", "鋪床", "鋪被", "鋪地氈", "鋪地毯", "鋪枱布", "鋪成",
+)
+POU1_BEFORE = ("床鋪", "被鋪", "臥鋪", "卧鋪", "打地鋪", "平鋪", "一鋪")
+POU2_SHOPS = ("當鋪", "金鋪", "雜貨鋪")
 DOU3_NEXT = set("好幾咁半晚夜朝日最勁盡嘔甩累暈到唔想要成晒曬死")
 
 # learned from HKCanCor: (kind, context, corrected reading, reading it corrects); kinds: c3 (prev, char, next), c2r (char, next), c2l (prev, char)
@@ -119,7 +143,6 @@ CONTEXT_RULES = [
     ('c2l', ('試', '下'), 'haa5', 'haa6'),
     ('c2l', ('諗', '下'), 'haa5', 'haa6'),
     ('c2l', ('講', '下'), 'haa5', 'haa6'),
-    ('c2l', ('講', '返'), 'faan1', 'faan2'),
     ('c2r', ('下', '你'), 'haa5', 'haa6'),
     ('c2r', ('下', '佢'), 'haa5', 'haa6'),
     ('c2r', ('下', '先'), 'haa5', 'haa6'),
@@ -128,16 +151,8 @@ CONTEXT_RULES = [
     ('c2r', ('使', '唔'), 'sai2', 'si2'),
     ('c2r', ('坐', '喺'), 'co5', 'zo6'),
     ('c2r', ('轉', '#'), 'zyun3', 'zyun2'),
-    ('c2r', ('返', '#'), 'faan1', 'faan2'),
-    ('c2r', ('返', '佢'), 'faan1', 'faan2'),
-    ('c2r', ('返', '出'), 'faan1', 'faan2'),
-    ('c2r', ('返', '到'), 'faan1', 'faan2'),
-    ('c2r', ('返', '啲'), 'faan1', 'faan2'),
-    ('c2r', ('返', '屋'), 'faan1', 'faan2'),
-    ('c2r', ('返', '返'), 'faan1', 'faan2'),
     ('c2r', ('重', '係'), 'zung6', 'cung5'),
     ('c2r', ('重', '好'), 'zung6', 'cung5'),
-    ('c3', ('#', '返', '到'), 'faan1', 'faan2'),
     ('c3', ('#', '重', '係'), 'zung6', 'cung5'),
     ('c3', ('#', '重', '有'), 'zung6', 'cung5'),
     ('c3', ('#', '重', '要'), 'zung6', 'cung5'),
@@ -241,6 +256,26 @@ def _literary_sik(chars, i):
     return bool(ECLIPSE.search(said[:i])) and not said[i + 1:].startswith(LOSS_NEXT)
 
 
+def _literary_faan(chars, i):
+    """Is the 返 at chars[i] inside one of LITERARY_FAAN (and not at the start of one of FAAN1_EXCEPT), across segmentation cuts?"""
+    if any("".join(chars[i:i + len(w)]) == w for w in FAAN1_EXCEPT):
+        return False
+    for w in LITERARY_FAAN:
+        for k, c in enumerate(w):
+            if c == "返" and i - k >= 0 and "".join(chars[i - k:i - k + len(w)]) == w:
+                return True
+    return False
+
+
+def _covers(chars, i, words, ch):
+    """Is chars[i] (the character `ch`) inside an occurrence of one of `words`, across segmentation cuts?"""
+    for w in words:
+        for k, c in enumerate(w):
+            if c == ch and i - k >= 0 and "".join(chars[i - k:i - k + len(w)]) == w:
+                return True
+    return False
+
+
 def apply(words, per_word):
     """words: segmented words of one clause; per_word: [[syllable per character] per word] (ToJyutping readings).
     -> the same structure with colloquial readings."""
@@ -263,8 +298,11 @@ def apply(words, per_word):
     tok = [w for w in words for _ in w]  # the segmented word each character belongs to
     off = [k for w in words for k in range(len(w))]  # the position of each character in its word
     default = [x for j in per_word for x in j]
+    for i, ch in enumerate(chars):  # 返 (rule 17), before the lexicon check: the lone word 返 is faan1 in TOKENS, but 返 | 航 is literary
+        if ch == "返" and flat[i] in ("faan1", "faan2"):
+            flat[i] = "faan2" if _literary_faan(chars, i) else "faan1"
     for i, ch in enumerate(chars):
-        if flat[i] != default[i]:  # already changed by the word lexicon
+        if ch == "返" or flat[i] != default[i]:  # 返 is settled above; others: already changed by the word lexicon
             continue
         p, n = _han(chars[i - 1] if i else ""), _han(chars[i + 1] if i + 1 < len(chars) else "")
         cur = flat[i]
@@ -302,6 +340,8 @@ def apply(words, per_word):
             flat[i] = "sit6"
         elif ch == "嗎" and cur == "maa1" and n != "啡":  # the question particle (maa3); maa1 is the 嗎 of 嗎啡 "morphine"
             flat[i] = "maa3"
+        elif ch == "鋪" and cur == "pou1" and not _covers(chars, i, POU1_AFTER + POU1_BEFORE, "鋪"):  # rule 18: the shop
+            flat[i] = "pou2" if _covers(chars, i, POU2_SHOPS, "鋪") else "pou3"
         elif ch == "六" and cur == "luk1":  # ToJyutping's words 二六 / 四六 (so 二零二六年); 六 is luk6 in every dictionary and in speech
             flat[i] = "luk6"
         else:

@@ -672,3 +672,91 @@ def test_maa_readings_through_the_real_segmenter(sentence, expected):
 
     tokens = text_readings(prepare_text(sentence, "yue", "pydips", False, jyutping=True))
     assert [t["jyutping"] for t in tokens if t["text"] == "嗎"] == expected
+
+
+# 返 (rule 17): faan1 everywhere, faan2 only inside a literary word (LITERARY_FAAN), across segmentation cuts (maintainer, 2026-12-03)
+def every_faan(words):
+    return [j for w, out in zip(words, corrected(words)) for c, j in zip(w, out) if c == "返"]
+
+
+@pytest.mark.parametrize("words", [
+    ["唔該", "提供返", "你", "嘅", "聯絡", "電話"], ["畀返", "我"], ["攞返"], ["睇返"], ["講返", "個", "故事"], ["還返"], ["收返", "錢"], ["做返", "功課"],
+    ["我", "返", "屋企"], ["返", "工"], ["返學"], ["返去"], ["返嚟"], ["返"], ["佢", "返咗", "香港"], ["返", "港島"], ["返港島"], ["返", "國內"], ["快啲", "返", "來"],
+])
+def test_faan_is_faan1(words):
+    assert every_faan(words) == ["faan1"]
+
+
+@pytest.mark.parametrize("words", [
+    ["返回", "主頁"], ["返回"], ["往返"], ["重返", "校園"], ["遣返"], ["折返"], ["返航"], ["返", "航"], ["返", "老", "還", "童"], ["返老還童"], ["返射"], ["返影"],
+    ["返程"], ["返還"], ["返抵", "香港"], ["迴光", "返照"], ["流連忘返"], ["流連", "忘", "返"], ["一去", "不", "返"], ["返璞歸真"], ["返祖"], ["往返", "。"],
+    ["返港"], ["返", "港"], ["學生", "返港", "升學"], ["返國"], ["返家"], ["返", "家"],
+])
+def test_literary_faan_is_faan2(words):
+    assert every_faan(words) == ["faan2"]
+
+
+def test_each_faan_of_a_clause_is_judged_on_its_own():
+    assert every_faan(["往返", "之後", "記得", "畀返", "張", "飛", "我"]) == ["faan2", "faan1"]
+
+
+def test_faan_rule_leaves_other_characters_alone():
+    assert colloquial.apply(["翻譯"], [["faan1", "jik6"]]) == [["faan1", "jik6"]]
+    assert colloquial.apply(["反射"], [["faan2", "se6"]]) == [["faan2", "se6"]]
+
+
+@pytest.mark.parametrize("sentence, expected", [
+    ("好嘅，明白係嚟自取。唔該提供返你嘅聯絡電話號碼先？", ["faan1"]), ("唔該畀返張單我。", ["faan1"]), ("我聽日返工。", ["faan1"]),
+    ("請返回主頁。", ["faan2"]), ("架飛機已經返航。", ["faan2"]), ("佢想返老還童。", ["faan2"]), ("呢班船往返長洲。", ["faan2"]), ("佢下個月返港。", ["faan2"]), ("留學生返國發展。", ["faan2"]), ("佢放工就返家。", ["faan2"]), ("我坐車返港島。", ["faan1"]),
+])
+def test_faan_readings_through_the_real_segmenter(sentence, expected):
+    pytest.importorskip("pydips")
+    pytest.importorskip("pycantonese")
+    from jyutvoice.text.jyutping_output import text_readings
+    from jyutvoice.utils.onnx_infer import prepare_text
+
+    tokens = text_readings(prepare_text(sentence, "yue", "pydips", False, jyutping=True))
+    assert [t["jyutping"] for t in tokens if t["text"] == "返"] == expected
+
+
+# 鋪 (rule 18): pou3 "shop" (pou2 in 當鋪 金鋪 雜貨鋪), pou1 for spreading / paving / bedding / "a round" (maintainer: 三樓F鋪 is pou3, 2026-12-03)
+def every_pou(words):
+    return [j for w, out in zip(words, corrected(words)) for c, j in zip(w, out) if c == "鋪"]
+
+
+@pytest.mark.parametrize("words", [
+    ["三樓", "F", "鋪"], ["店鋪"], ["商鋪"], ["地鋪"], ["鋪頭"], ["鋪位"], ["鋪租"], ["間", "鋪"], ["開咗", "間", "鋪"], ["藥鋪"], ["街", "鋪"], ["鋪"], ["呢間", "鋪", "好", "平"],
+])
+def test_shop_pou_is_pou3(words):
+    assert every_pou(words) == ["pou3"]
+
+
+@pytest.mark.parametrize("words", [["當鋪"], ["當", "鋪"], ["金鋪"], ["雜貨鋪"], ["雜貨", "鋪"]])
+def test_shop_names_with_the_changed_tone_are_pou2(words):
+    assert every_pou(words) == ["pou2"]
+
+
+@pytest.mark.parametrize("words", [
+    ["鋪", "路"], ["鋪設", "電纜"], ["鋪排"], ["鋪", "天蓋", "地"], ["平鋪", "直敘"], ["鋪", "張", "浪費"], ["鋪", "平", "道路"], ["鋪", "墊"], ["鋪滿"], ["鋪", "床"],
+    ["床鋪"], ["被鋪"], ["臥鋪"], ["打", "地", "鋪"], ["一鋪", "清", "袋"], ["鋪咗", "地氈"], ["鋪", "地氈"], ["鋪陳"],
+])
+def test_spreading_pou_stays_pou1(words):
+    assert every_pou(words) == ["pou1"]
+
+
+def test_pou_rule_fires_only_on_pou1():
+    assert colloquial.apply(["鋪"], [["pou3"]]) == [["pou3"]]
+
+
+@pytest.mark.parametrize("sentence, expected", [
+    ("你想唔想改返做嚟上環熟食中心三樓F鋪自取呢？", ["pou3"]), ("佢喺旺角開咗間鋪。", ["pou3"]), ("呢度啲店鋪好多。", ["pou3"]), ("去當鋪當嘢。", ["pou2"]),
+    ("政府會鋪路。", ["pou1"]), ("佢幫我鋪床。", ["pou1"]), ("呢一鋪輸晒。", ["pou1"]),
+])
+def test_pou_readings_through_the_real_segmenter(sentence, expected):
+    pytest.importorskip("pydips")
+    pytest.importorskip("pycantonese")
+    from jyutvoice.text.jyutping_output import text_readings
+    from jyutvoice.utils.onnx_infer import prepare_text
+
+    tokens = text_readings(prepare_text(sentence, "yue", "pydips", False, jyutping=True))
+    assert [t["jyutping"] for t in tokens if t["text"] == "鋪"] == expected
