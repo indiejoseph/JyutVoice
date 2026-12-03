@@ -40,6 +40,10 @@ class APIConfig:
     device: str = os.getenv("DEVICE", "cpu")
     precision: str = os.getenv("PRECISION", "fp32")
     vocoder_precision: str = os.getenv("VOCODER_PRECISION", "fp32")
+    # On a GPU the CFM flow decoder runs compiled as CUDA graphs over padded length buckets (jyutvoice/utils/compiled_decoder.py: 2.4-6.7x faster on an RTX 3090 in bf16, every bucket
+    # compiled at start). COMPILE_DECODER=false runs it eagerly as before; ignored on the CPU. COMPILE_BUCKETS: comma-separated mel frame counts (50 per second).
+    compile_decoder: bool = _env_bool("COMPILE_DECODER", True)
+    compile_buckets: str = os.getenv("COMPILE_BUCKETS", "")
 
     # CPU threads: on the CPU the flow decoder and the vocoder (PyTorch) take almost all of the time; 0 leaves PyTorch's default (all cores)
     torch_threads: int = int(os.getenv("TORCH_NUM_THREADS", "0"))

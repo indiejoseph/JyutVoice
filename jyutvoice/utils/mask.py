@@ -199,12 +199,9 @@ def add_optional_chunk_mask(
     else:
         chunk_masks = masks
     assert chunk_masks.dtype == torch.bool
-    if (chunk_masks.sum(dim=-1) == 0).sum().item() != 0:
-        print(
-            "get chunk_masks all false at some timestep, force set to true, make sure they are masked in futuer computation!"
-        )
-        chunk_masks[chunk_masks.sum(dim=-1) == 0] = True
-    return chunk_masks
+    # rows that are all false (a fully padded timestep) are set to true; they must be masked in later computation. Branch-free (no `.item()`): the old check-and-print read a value
+    # back from the GPU, which broke the compiled decoder's graph at every attention stage (jyutvoice/utils/compiled_decoder.py); the result is the same
+    return chunk_masks | (chunk_masks.sum(dim=-1, keepdim=True) == 0)
 
 
 def pad_3D(

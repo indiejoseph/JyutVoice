@@ -105,6 +105,7 @@ class HealthResponse(BaseModel):
     duration_model: Optional[str] = Field(default=None, description="flow (sampler) or regression")
     prosody: Optional[bool] = Field(default=None, description="Whether the exported model has ProsodyCFM")
     fast_decoder: bool = Field(default=False, description="Whether the distilled fast decoder is loaded (request field decoder=fast)")
+    compiled_decoder: bool = Field(default=False, description="Whether the CFM flow decoder runs compiled as CUDA graphs (GPU servers, COMPILE_DECODER)")
     decoder: str = Field(default="cfm", description="The decoder a request without `decoder` uses: cfm or fast")
     cached_prompts: int = Field(default=0, description="Voices in the prompt cache")
     version: str = Field(default="1.0.0")

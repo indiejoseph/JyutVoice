@@ -10,8 +10,11 @@ ENV PYTHONUNBUFFERED=1 \
     NLTK_DATA=/opt/nltk_data \
     JYUTVOICE_TN_CACHE=/opt/tn_cache
 
+# INSTALL_COMPILER=true (the GPU image): torch.compile's Triton backend builds a small C launcher at run time and needs a C compiler (jyutvoice/utils/compiled_decoder.py)
+ARG INSTALL_COMPILER=false
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg libsndfile1 \
+    && if [ "$INSTALL_COMPILER" = "true" ]; then apt-get install -y --no-install-recommends gcc libc6-dev; fi \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

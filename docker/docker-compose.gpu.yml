@@ -2,6 +2,9 @@
 #     docker compose -f docker/docker-compose.gpu.yml up -d --build
 # It reads the same docker/.env as the CPU file (API_KEY, ONNX_MODELS_DIR, ...), and is a separate container (jyutvoice-api-gpu, GPU_API_PORT, default 8002) in its own
 # compose project, so it can run beside the CPU one. Set PRECISION=fp32 for the unrounded flow decoder, VOCODER_PRECISION=bf16 to run HiFT in bf16 too.
+# The CFM flow decoder runs compiled as CUDA graphs (COMPILE_DECODER, jyutvoice/utils/compiled_decoder.py): every length bucket compiles at start (about 6 minutes on an RTX 3090 the
+# first time). The compile cache is kept in COMPILE_CACHE_DIR (default ../.cache/compile-gpu): create it as the user that owns the repo (uid 1000, the container's `app`) before
+# the first start, or Docker creates it as root and the cache cannot be written.
 name: jyutvoice-gpu
 
 services:
@@ -11,6 +14,7 @@ services:
       dockerfile: docker/Dockerfile
       args:
         TORCH_INDEX: https://download.pytorch.org/whl/cu124
+        INSTALL_COMPILER: "true"
     image: jyutvoice-api:gpu
     container_name: jyutvoice-api-gpu
     restart: unless-stopped
@@ -23,6 +27,10 @@ services:
       DEVICE: cuda
       PRECISION: "${PRECISION:-bf16}"
       VOCODER_PRECISION: "${VOCODER_PRECISION:-fp32}"
+      COMPILE_DECODER: "${COMPILE_DECODER:-true}"
+      COMPILE_BUCKETS: "${COMPILE_BUCKETS:-}"
+      TORCHINDUCTOR_CACHE_DIR: /cache/inductor
+      TRITON_CACHE_DIR: /cache/triton
       # The CPU still runs the text front end, the CAMPPlus x-vector and the small ONNX acoustic model
       TORCH_NUM_THREADS: "${TORCH_NUM_THREADS:-0}"
       ONNX_NUM_THREADS: "${ONNX_NUM_THREADS:-2}"
@@ -45,6 +53,7 @@ services:
     volumes:
       - ${ONNX_MODELS_DIR:-../onnx_models}:/app/onnx_models:ro
       - ${PRETRAINED_MODELS_DIR:-../pretrained_models}:/app/pretrained_models:ro
+      - ${COMPILE_CACHE_DIR:-../.cache/compile-gpu}:/cache
     deploy:
       resources:
         reservations:
@@ -57,4 +66,4 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 180s
+      start_period: 900s  # the decoder compiles every length bucket before the server answers
