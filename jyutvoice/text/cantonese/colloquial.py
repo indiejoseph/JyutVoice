@@ -315,7 +315,9 @@ def apply(words, per_word):
             flat[i] = "mou5"
         elif ch == "咁" and cur == "gam3" and (n == "#" or (p == "#" and n in CONNECTIVE_NEXT)):
             flat[i] = "gam2"
-        elif ch == "假" and cur == "gaa2" and tok[i] == "假" and p in HOLIDAY_PREV:
+        elif ch == "假" and cur == "gaa2" and tok[i] == "假" and (
+            p in HOLIDAY_PREV or (i >= 2 and chars[i - 2] in "放請" and p in "咗緊過埋返")
+        ):
             flat[i] = "gaa3"
         elif ch == "正" and cur == "zing3" and tok[i] == "正" and p in GREAT_PREV and n not in GREAT_NEXT_BLOCK:
             flat[i] = "zeng3"

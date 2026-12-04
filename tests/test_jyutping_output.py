@@ -137,3 +137,15 @@ def test_the_title_rules_are_off_with_the_colloquial_switch(monkeypatch):
     monkeypatch.setattr(colloquial, "COLLOQUIAL_READINGS", False)
     assert [t["jyutping"] for t in jo.text_readings("zaa1 太 !")][:2] == ["zaa1", "taai3"]
     assert [t["jyutping"] for t in jo.text_readings("陳太")] == ["can4", "taai3"]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("今日 單 先生 請咗 假 。", "gaa3"),
+    ("今日 單 先生 請 咗 假 。", "gaa3"),
+    ("佢 放咗 假 。", "gaa3"),
+    ("我 想 請假 。", "gaa3"),
+    ("假設 係 真 嘅 。", "gaa2"),
+])
+def test_gaa_holiday_after_verb_with_aspect(text, expected):
+    tokens = jo.text_readings(text)
+    assert [t["jyutping"] for t in tokens if t["text"] == "假"] == [expected]
