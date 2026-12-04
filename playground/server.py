@@ -26,7 +26,7 @@ LOCAL_VOICES_DIR = os.path.join(HERE, "voices.local")  # git-ignored: clips that
 INDEX_PATH = os.path.join(HERE, "index.html")
 
 # Settings of the model the page may set; everything else in a request is dropped (the key and the API's own routing fields stay the proxy's business).
-SETTINGS = ("speed", "flow_steps", "dp_temperature", "prosody_temperature", "prosody_strength", "prosody", "normalize_text", "input_type")
+SETTINGS = ("speed", "decoder", "flow_steps", "contour_gain", "contour_expressiveness", "min_e_nucleus", "dp_temperature", "prosody_temperature", "prosody_strength", "prosody", "normalize_text", "input_type")
 TURN_RE = re.compile(r"\[S([1-4])\]")
 TURN_GAP_S = 0.25
 # The API draws chunk i of a text with seed + i, so the turns of a dialogue start this far apart to never share a chunk seed.

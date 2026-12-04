@@ -44,13 +44,20 @@ class SpeechRequest(BaseModel):
         "stricter clients. Unlike the SoulX-Podcast API the default is false."
     ))
     seed: Optional[int] = Field(default=None, ge=0, le=2**62, description="Sampling seed (durations, ProsodyCFM, vocoder noise; the flow decoder's noise is fixed). Omitted: random per request. Chunk i uses seed + i.")
-    decoder: Optional[Literal["cfm", "fast"]] = Field(default=None, description=(
+    decoder: Optional[Literal["cfm", "fast", "contour"]] = Field(default=None, description=(
         "Which flow decoder renders the mel. `cfm`: the 10-step CFM decoder (the reference quality). `fast`: the distilled 1-2 step decoder, about 3x faster end to end on a CPU "
         "(measured: same CER, speaker similarity and level; DNSMOS -0.013 at 2 steps, -0.036 at 1 step; nobody heard a difference in a blind test). `fast` is refused (400) on a "
-        "server without its weights (see /health `fast_decoder`). Default: the server's DECODER (cfm)."
+        "server without its weights (see /health `fast_decoder`). `contour` (EXPERIMENTAL): a contour head samples the pitch / voicing / energy movement of the sentence from its text and a contour-following 2-step decoder renders it (fields `contour_gain`, `contour_expressiveness`; flow_steps 1 or 2; refused with 400 when the server has no contour weights, see /health `contour_decoder`, and with event tags or prosody=false). In a blind test the default decoder was preferred. Default: the server's DECODER (cfm)."
     ))
     flow_steps: Optional[int] = Field(default=None, ge=1, le=50, description=(
         "Flow decoder steps (default FLOW_STEPS, 10; for decoder=fast: 1 or 2, default FAST_FLOW_STEPS, 2). The cost on a CPU is linear in it; only 10 was scored for the cfm decoder."
+    ))
+    contour_gain: Optional[float] = Field(default=None, ge=0.0, le=3.0, description=(
+        "decoder=contour only. Multiplies the sampled pitch movement (default 1). In a blind test 1.5 was heard as slightly wider than the default decoder and 2.5 as odd; 0 flattens the pitch."
+    ))
+    contour_expressiveness: Optional[float] = Field(default=None, ge=0.0, le=10.0, description=(
+        "decoder=contour only. Target pitch spread of the sentence, in semitones (the standard deviation of the voiced pitch; a calm voice is about 2-3, the dramatic narrator the head was trained on about 4.5-5). "
+        "Omitted: no target, the head chooses."
     ))
     prosody: Optional[bool] = Field(default=None, description="Sample the decoder's input features with ProsodyCFM (default: yes when the exported model has it).")
     normalize_text: Optional[bool] = Field(default=None, description="Read out numbers, dates, money and symbols before synthesis (default TEXT_NORMALIZE, true).")
@@ -105,8 +112,9 @@ class HealthResponse(BaseModel):
     duration_model: Optional[str] = Field(default=None, description="flow (sampler) or regression")
     prosody: Optional[bool] = Field(default=None, description="Whether the exported model has ProsodyCFM")
     fast_decoder: bool = Field(default=False, description="Whether the distilled fast decoder is loaded (request field decoder=fast)")
+    decoder: str = Field(default="cfm", description="The decoder a request without `decoder` uses: cfm, fast or contour")
+    contour_decoder: bool = Field(default=False, description="Whether the experimental contour decoder is loaded (request field decoder=contour)")
     compiled_decoder: bool = Field(default=False, description="Whether the CFM flow decoder runs compiled as CUDA graphs (GPU servers, COMPILE_DECODER)")
-    decoder: str = Field(default="cfm", description="The decoder a request without `decoder` uses: cfm or fast")
     cached_prompts: int = Field(default=0, description="Voices in the prompt cache")
     version: str = Field(default="1.0.0")
 

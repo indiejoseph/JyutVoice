@@ -10,7 +10,7 @@ Three sets exist. **Which one is "the fallback" is the maintainer's call**:
 |---|---|---|
 | **A. Cantonese-only best** (`checkpoints/best/`) | the model chosen and approved by ear on 2026-10-21 ("mix, noise 0.5"); no English | Cantonese quality matters more than code-mixing |
 | **B. English-capable pipeline** (`checkpoints/best_en/`) | what `onnx_models/` holds and what the API and the playground served until 2026-10-24; costs about one point of Cantonese syllable error rate; known English problem (`Zoom`, `interview` stress) | you need English words, or you want the same encoder the semantic runs are built on |
-| **C. zoengjyutgaai `full` pair** (`checkpoints/zjg_full/`, `onnx_models_zjg_full/`) | **what the API and the playground serve since 2026-10-24**: B's encoder with a duration sampler and a ProsodyCFM trained with the zoengjyutgaai storytelling clips (see [training.md](training.md)); by ear better than B only with the actor's own dramatic reference clip, no audible difference with other voices | the maintainer's choice of 2026-10-24 |
+| **C. zoengjyutgaai `full` pair** (`checkpoints/zjg_full/`, `onnx_models_zjg_full/`) | what the API and the playground served 2026-10-24 to 2026-11-28 (now replaced by D-labels): B's encoder with a duration sampler and a ProsodyCFM trained with the zoengjyutgaai storytelling clips (see [training.md](training.md)); by ear better than B only with the actor's own dramatic reference clip, no audible difference with other voices | the maintainer's choice of 2026-10-24 |
 
 Semantic-prosody runs read caches of **B's** encoder and warm-start from a **B**-encoder ProsodyCFM, and nothing in the deployed path (ONNX, API, playground) uses them yet, so a failed
 semantic run leaves B untouched; going "back" means using B's ProsodyCFM instead of the semantic checkpoint.
@@ -60,7 +60,7 @@ Rebuild the ONNX files, if `onnx_models_best/` is lost: `python scripts/export_o
 Rebuild the ONNX files: `python scripts/export_onnx.py --checkpoint checkpoints/best_en/yue_en_flowdp_epoch018.ckpt --prosody-ckpt checkpoints/best_en/prosody_cfm_mix_en.pt --output-dir onnx_models`
 (add `--base-config configs/synth_flowdp.yaml` if you changed the config's default). The exported graphs are not guaranteed to be byte-identical to the ones above (compare behaviour, not hashes).
 
-## C. zoengjyutgaai `full` pair (served since 2026-10-24)
+## C. zoengjyutgaai `full` pair (served 2026-10-24 to 2026-11-28)
 
 | file | bytes | sha256 |
 |---|---|---|
@@ -77,7 +77,7 @@ Rebuild the ONNX files: `python scripts/export_onnx.py --checkpoint checkpoints/
 - Measured: with one reference clip it scores 0.8 points better adjusted Cantonese SER than B at the same pace, and English words 99% (B 97%); by ear the difference shows only with the actor's own dramatic
   clip. Weights came from `checkpoints_*` runs on a GPU cluster (`scripts/genkai/`); copies of the training outputs are outside the repository.
 
-## D. Set D candidate `D-labels` (archived and exported 2026-11-26; NOT deployed)
+## D. Set D `D-labels` (archived and exported 2026-11-26; SERVED since 2026-11-28 at `LENGTH_SCALE` 1.15)
 
 Shipped epoch-14 encoder (frozen, so `text_encoder.onnx` is byte-identical to B's and C's), same-speaker x-vector swap, corrected zoengjyutgaai labels in stages 2-3
 ([training-set-d.md](training-set-d.md)). Copied from winrex2 `tmp/zjg_train/runs/`; the winrex2 originals are kept.
@@ -102,7 +102,7 @@ Shipped epoch-14 encoder (frozen, so `text_encoder.onnx` is byte-identical to B'
 1. **Code.** `git switch prosody-cfm` (commit or stash work on `semantic-prosody` first; its files are untracked or modified, not committed as of 2026-10-22). The `semantic-prosody` code is optional and
    changes nothing for a checkpoint trained without `--semantic`; a ProsodyCFM from either set loads on that branch as is.
 2. **API / playground with set B** (what they served until 2026-10-24): `docker/.env` (git-ignored) has a line `ONNX_MODELS_DIR=../onnx_models_zjg_full` (added 2026-10-24); change it to `ONNX_MODELS_DIR=../onnx_models`
-   and run `docker compose -f docker/docker-compose.yml up -d jyutvoice-api` (the container restarts in about 30 s; the playground proxies the API and needs no change). Set C is the same line with `../onnx_models_zjg_full`.
+   and run `docker compose -f docker/docker-compose.yml up -d jyutvoice-api` (the container restarts in about 30 s; the playground proxies the API and needs no change). Set C is the same line with `../onnx_models_zjg_full`. **Since 2026-11-28 the line is `ONNX_MODELS_DIR=../onnx_models_d_labels` together with `LENGTH_SCALE=1.15`; to go back to set C use `../onnx_models_zjg_full` and delete the `LENGTH_SCALE` line (default 1.1), then `up -d --no-build` for `docker-compose.yml` and `docker-compose.gpu.yml`.**
 3. **API with set A**: `ONNX_MODELS_DIR=../onnx_models_best docker compose -f docker/docker-compose.yml up -d jyutvoice-api` (the mount is read-only; the playground proxies the API and needs no change).
    A variable on the command line wins over `docker/.env`; to make a choice stay, edit the `ONNX_MODELS_DIR` line in `docker/.env`. Not run end to end; check a code-mixed sentence first, set A has no English.
 4. **Command line**: `python infer_onnx.py --onnx_dir onnx_models_best` (A) or `--onnx_dir onnx_models` (B).

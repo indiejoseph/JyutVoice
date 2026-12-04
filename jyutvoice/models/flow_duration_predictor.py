@@ -137,10 +137,12 @@ class FlowDurationPredictor(nn.Module):
         kl_weight: float = 0.0,
         kl_free_bits: float = 0.05,
         aux_total_weight: float = 0.0,
+        style_dim: int = 0,
+        style_dropout: float = 0.15,
     ):
         super().__init__()
-        if velocity not in ("pointwise", "coupled"):
-            raise ValueError(f"velocity must be 'pointwise' or 'coupled', got {velocity!r}")
+        if velocity not in ("pointwise", "coupled", "ode"):
+            raise ValueError(f"velocity must be 'pointwise', 'coupled', or 'ode', got {velocity!r}")
         self.infer_steps, self.infer_cfg_scale, self.infer_temperature = infer_steps, infer_cfg_scale, infer_temperature  # sampling defaults
         self.in_channels = in_channels
         self.filter_channels = filter_channels
@@ -152,6 +154,8 @@ class FlowDurationPredictor(nn.Module):
         self.latent_dropout = latent_dropout
         self.kl_weight, self.kl_free_bits, self.aux_total_weight = kl_weight, kl_free_bits, aux_total_weight
         self.clause_pos_dim = clause_pos_dim
+        self.style_dim = style_dim
+        self.style_dropout = style_dropout
         self.last_losses = {}
 
         # Feature projections
@@ -194,7 +198,9 @@ class FlowDurationPredictor(nn.Module):
             nn.Linear(filter_channels, filter_channels),
         )
 
-        # Context backbone (dilated ConvNeXt blocks for wide receptive field across sentence)
+        # Context backbone (dilated ConvNeXt blocks for wide receptive field across sentence;
+        # when velocity == "ode", these blocks run INSIDE forward_velocity on the noisy state with ChannelNorm + AdaLN)
+        block_norm = "channel" if velocity == "ode" else norm
         self.blocks = nn.ModuleList()
         for i in range(n_layers):
             d = dilations[i % len(dilations)]
@@ -205,13 +211,21 @@ class FlowDurationPredictor(nn.Module):
                     dilation=d,
                     mlp_ratio=4,
                     p_dropout=p_dropout,
-                    norm=norm,
+                    norm=block_norm,
                 )
             )
+
+        if style_dim > 0:
+            self.style_proj = nn.Linear(style_dim, filter_channels, bias=False)
+            nn.init.zeros_(self.style_proj.weight)
+        else:
+            self.style_proj = None
 
         # Velocity net for Flow Matching
         self.dur_in_proj = nn.Conv1d(1, filter_channels, 1)
         self.time_proj = nn.Linear(filter_channels, filter_channels)
+        self.ode_ada = None
+        self._ode_attn_after = {}
         if velocity == "coupled":  # runs at every ODE step, so it works at a narrower width (`vel_channels`) to stay inside the CPU budget
             vc = vel_channels
             self.vel_in = nn.Conv1d(filter_channels, vc, 1)
@@ -222,11 +236,30 @@ class FlowDurationPredictor(nn.Module):
             from jyutvoice.models.text_encoder import MultiHeadAttention
 
             self.vel_attn = nn.ModuleList(MultiHeadAttention(vc, vc, vel_heads, p_dropout=p_dropout) for _ in range(n_vel_attn))
+        elif velocity == "ode":
+            vc = filter_channels
+            self.vel_in = self.vel_blocks = None
+            self.ode_ada = nn.ModuleList(nn.Linear(filter_channels, 2 * filter_channels) for _ in range(n_layers))
+            for ada in self.ode_ada:
+                nn.init.zeros_(ada.weight)
+                nn.init.zeros_(ada.bias)
+            if n_vel_attn > 0:
+                from jyutvoice.models.text_encoder import MultiHeadAttention
+
+                self.vel_attn_norm = nn.ModuleList(ChannelNorm(vc) for _ in range(n_vel_attn))
+                self.vel_attn = nn.ModuleList(MultiHeadAttention(vc, vc, vel_heads, p_dropout=p_dropout) for _ in range(n_vel_attn))
+                # Evenly place RoPE self-attention after blocks (e.g. blocks 1 and 3 for n_layers=4, n_vel_attn=2)
+                stride = max(1, n_layers // n_vel_attn)
+                for k in range(n_vel_attn):
+                    pos = min(n_layers - 1, (k + 1) * stride - 1)
+                    self._ode_attn_after[pos] = k
+            else:
+                self.vel_attn_norm = self.vel_attn = None
         else:
             vc = filter_channels
             self.vel_in = self.vel_blocks = self.vel_attn_norm = self.vel_attn = None
         self.out_proj = nn.Sequential(
-            make_norm("channel" if (norm == "channel" or velocity == "coupled") else "group", vc),
+            make_norm("channel" if (norm == "channel" or velocity in ("coupled", "ode")) else "group", vc),
             nn.GELU(),
             nn.Conv1d(vc, 1, 1),
         )
@@ -296,8 +329,9 @@ class FlowDurationPredictor(nn.Module):
             cond = cond + self.latent_proj(z.to(x.dtype)).unsqueeze(-1)
 
         cond = cond * x_mask
-        for block in self.blocks:
-            cond = block(cond, x_mask)
+        if self.velocity != "ode":
+            for block in self.blocks:
+                cond = block(cond, x_mask)
 
         return cond
 
@@ -307,16 +341,29 @@ class FlowDurationPredictor(nn.Module):
         t: torch.Tensor,
         cond: torch.Tensor,
         x_mask: torch.Tensor,
+        style_z: torch.Tensor = None,
     ) -> torch.Tensor:
         """
         Predicts d(w_t)/dt given w_t (B, 1, T), time t (B,), and condition (B, C, T).
         """
         h_w = self.dur_in_proj(w_t)
         t_emb = self.time_emb(t)  # (B, C)
+        if style_z is not None and self.style_proj is not None:
+            t_emb = t_emb + self.style_proj(style_z.to(t_emb.dtype))
         h_t = self.time_proj(t_emb).unsqueeze(-1)  # (B, C, 1)
 
         h = (h_w + cond + h_t) * x_mask
-        if self.vel_blocks is not None:
+        if self.velocity == "ode":
+            attn_mask = (x_mask.unsqueeze(2) * x_mask.unsqueeze(-1)) if self.vel_attn is not None else None
+            for idx, (block, ada) in enumerate(zip(self.blocks, self.ode_ada)):
+                scale, shift = ada(t_emb).unsqueeze(-1).chunk(2, dim=1)
+                h = (h * (1.0 + scale) + shift) * x_mask
+                h = block(h, x_mask)
+                if idx in self._ode_attn_after:
+                    k = self._ode_attn_after[idx]
+                    y = self.vel_attn_norm[k](h) * x_mask
+                    h = (h + self.vel_attn[k](y, y, attn_mask)) * x_mask
+        elif self.vel_blocks is not None:
             h = self.vel_in(h) * x_mask
             for block in self.vel_blocks:
                 h = block(h, x_mask)
@@ -339,6 +386,7 @@ class FlowDurationPredictor(nn.Module):
         pause_mask: torch.Tensor = None,
         clause_pos: torch.Tensor = None,
         latent: str = "posterior",
+        style_z: torch.Tensor = None,
     ) -> torch.Tensor:
         """
         `latent` (latent models only): "posterior" (training: z ~ q(z | target durations)) or "prior" (z ~ p(z | text), what inference does; for validation).
@@ -378,6 +426,11 @@ class FlowDurationPredictor(nn.Module):
             cfg_mask = (torch.rand(B, 1, 1, device=device) >= self.cfg_dropout).float()
             cond = cond * cfg_mask
 
+        if style_z is not None and self.training and self.style_dropout > 0.0:
+            style_z = style_z * (torch.rand(B, 1, device=device) >= self.style_dropout).to(style_z.dtype)
+        if style_z is not None:
+            style_z = style_z * cfg_mask.view(B, 1).to(style_z.dtype)
+
         # Sample time t ~ U(0, 1)
         t = torch.rand(B, device=device)
         t_expand = t.view(B, 1, 1)
@@ -391,7 +444,7 @@ class FlowDurationPredictor(nn.Module):
         u = (target_logw - (1.0 - self.sigma_min) * w_0) * x_mask
 
         # Predict vector field
-        pred_v = self.forward_velocity(w_t, t, cond, x_mask)
+        pred_v = self.forward_velocity(w_t, t, cond, x_mask, style_z=style_z)
 
         # Duration loss: weighted by valid token lengths
         if token_weight is None:
@@ -429,6 +482,7 @@ class FlowDurationPredictor(nn.Module):
         z: torch.Tensor = None,
         n_steps: int = None,
         cfg_scale: float = None,
+        style_z: torch.Tensor = None,
     ) -> torch.Tensor:
         """Euler integration from the given `noise` (B, 1, T) (already scaled by the temperature): (B, 1, T) log durations."""
         n_steps = self.infer_steps if n_steps is None else n_steps
@@ -436,13 +490,14 @@ class FlowDurationPredictor(nn.Module):
         B = x.shape[0]
         cond = self.extract_cond(x, x_mask, bert=bert, g=g, pause_mask=pause_mask, clause_pos=clause_pos, z=z)
         cond_null = torch.zeros_like(cond) if cfg_scale > 0.0 else None
+        style_null = torch.zeros_like(style_z) if (cfg_scale > 0.0 and style_z is not None) else None
         w = noise * x_mask
         dt = 1.0 / n_steps
         for i in range(n_steps):
             t = torch.full((B,), i * dt, device=x.device)
-            v = self.forward_velocity(w, t, cond, x_mask)
+            v = self.forward_velocity(w, t, cond, x_mask, style_z=style_z)
             if cfg_scale > 0.0:
-                v = (1.0 + cfg_scale) * v - cfg_scale * self.forward_velocity(w, t, cond_null, x_mask)
+                v = (1.0 + cfg_scale) * v - cfg_scale * self.forward_velocity(w, t, cond_null, x_mask, style_z=style_null)
             w = w + dt * v
         return w * x_mask
 
@@ -460,6 +515,7 @@ class FlowDurationPredictor(nn.Module):
         clause_pos: torch.Tensor = None,
         z: torch.Tensor = None,
         z_temperature: float = 1.0,
+        style_z: torch.Tensor = None,
     ) -> torch.Tensor:
         """
         Samples log-durations via Euler integration:
@@ -471,4 +527,4 @@ class FlowDurationPredictor(nn.Module):
         noise = torch.randn(B, 1, T, device=x.device) * temperature * x_mask
         if self.latent_dim > 0 and z is None:
             z = self.sample_prior(x, x_mask, z_temperature)
-        return self.sample(x, x_mask, noise, bert=bert, g=g, pause_mask=pause_mask, clause_pos=clause_pos, z=z, n_steps=n_steps, cfg_scale=cfg_scale)
+        return self.sample(x, x_mask, noise, bert=bert, g=g, pause_mask=pause_mask, clause_pos=clause_pos, z=z, n_steps=n_steps, cfg_scale=cfg_scale, style_z=style_z)

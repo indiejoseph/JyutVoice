@@ -2,7 +2,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from jyutvoice.models.flow_duration_predictor import SinusoidalPosEmb, ConvNeXt1DBlock, make_norm
+from jyutvoice.models.flow_duration_predictor import ChannelNorm, SinusoidalPosEmb, ConvNeXt1DBlock, make_norm
 from jyutvoice.flow.contour import CONTOUR_SCALES, N_CONTOUR
 
 EXPR_SCALE = 3.0  # semitones: the contour head's expressiveness scalar (utterance F0 sd) is fed as sd / 3
@@ -79,6 +79,10 @@ class ProsodyCFM(nn.Module):
         ctr_blocks: int = 3,
         ctr_vel_blocks: int = 2,
         ctr_expr_dropout: float = 0.3,
+        n_ode_attn: int = 2,
+        ode_heads: int = 4,
+        style_dim: int = 0,
+        style_dropout: float = 0.15,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -88,6 +92,9 @@ class ProsodyCFM(nn.Module):
         self.cfg_dropout = cfg_dropout
         self.sem_dim = sem_dim  # > 0: per-frame semantic vectors (B, sem_dim, T_mel) from the semantic stream modulate the condition, FiLM style (`sem_y`)
         self.sem_dropout = sem_dropout  # in training, the share of the batch whose semantic vectors are zeroed, so the model also works without them
+        self.velocity = velocity
+        self.style_dim = style_dim
+        self.style_dropout = style_dropout
 
         # Target decoder_h projection and condition projections
         self.target_proj = nn.Conv1d(in_channels, hidden_channels, 1)
@@ -135,7 +142,8 @@ class ProsodyCFM(nn.Module):
             nn.Linear(hidden_channels, hidden_channels),
         )
 
-        # 50 Hz frame-level ConvNeXt backbone
+        # 50 Hz frame-level ConvNeXt backbone (when velocity == "ode", runs INSIDE forward_velocity on h_t with ChannelNorm + AdaLN + RoPE attention)
+        block_norm = "channel" if velocity == "ode" else norm
         self.blocks = nn.ModuleList()
         for i in range(n_blocks):
             d = dilations[i % len(dilations)]
@@ -146,25 +154,50 @@ class ProsodyCFM(nn.Module):
                     dilation=d,
                     mlp_ratio=4,
                     p_dropout=p_dropout,
-                    norm=norm,
+                    norm=block_norm,
                 )
             )
 
-        # Velocity: "pointwise" (set C / D: every frame is its own ODE) or "coupled" (docs/phase1-coupled-delivery.md 2c, the light version): the noisy
-        # state goes through `n_vel_blocks` narrow ConvNeXt blocks (channel norm, `vel_channels` wide) at every step, so neighbouring frames are drawn together
-        if velocity not in ("pointwise", "coupled"):
-            raise ValueError(f"velocity must be 'pointwise' or 'coupled', got {velocity!r}")
+        if style_dim > 0:
+            self.style_proj = nn.Linear(style_dim, hidden_channels, bias=False)
+            nn.init.zeros_(self.style_proj.weight)
+        else:
+            self.style_proj = None
+
+        # Velocity: "pointwise" (set C / D: every frame is its own ODE), "coupled" (light narrow add-on), or "ode" (Fix #1: full backbone + RoPE attention inside ODE step)
+        if velocity not in ("pointwise", "coupled", "ode"):
+            raise ValueError(f"velocity must be 'pointwise', 'coupled', or 'ode', got {velocity!r}")
+        self.ode_ada = None
+        self.ode_attn_norm = None
+        self.ode_attn = None
+        self._ode_attn_after = {}
         if velocity == "coupled":
             vc = vel_channels
             self.vel_in = nn.Conv1d(hidden_channels, vc, 1)
             self.vel_blocks = nn.ModuleList(
                 ConvNeXt1DBlock(vc, kernel_size, dilations[i % len(dilations)], 2, p_dropout, norm="channel") for i in range(n_vel_blocks)
             )
+        elif velocity == "ode":
+            vc = hidden_channels
+            self.vel_in = self.vel_blocks = None
+            self.ode_ada = nn.ModuleList(nn.Linear(hidden_channels, 2 * hidden_channels) for _ in range(n_blocks))
+            for ada in self.ode_ada:
+                nn.init.zeros_(ada.weight)
+                nn.init.zeros_(ada.bias)
+            if n_ode_attn > 0:
+                from jyutvoice.models.text_encoder import MultiHeadAttention
+
+                self.ode_attn_norm = nn.ModuleList(ChannelNorm(vc) for _ in range(n_ode_attn))
+                self.ode_attn = nn.ModuleList(MultiHeadAttention(vc, vc, ode_heads, p_dropout=p_dropout) for _ in range(n_ode_attn))
+                stride = max(1, n_blocks // n_ode_attn)
+                for k in range(n_ode_attn):
+                    pos = min(n_blocks - 1, (k + 1) * stride - 1)
+                    self._ode_attn_after[pos] = k
         else:
             vc = hidden_channels
             self.vel_in = self.vel_blocks = None
         self.out_proj = nn.Sequential(
-            make_norm("channel" if (norm == "channel" or velocity == "coupled") else "group", vc),
+            make_norm("channel" if (norm == "channel" or velocity in ("coupled", "ode")) else "group", vc),
             nn.GELU(),
             nn.Conv1d(vc, in_channels, 1),
         )
@@ -267,8 +300,9 @@ class ProsodyCFM(nn.Module):
             cond = cond * (1.0 + gamma) + beta
 
         cond = cond * y_mask
-        for block in self.blocks:
-            cond = block(cond, y_mask)
+        if self.velocity != "ode":
+            for block in self.blocks:
+                cond = block(cond, y_mask)
 
         return cond
 
@@ -278,11 +312,25 @@ class ProsodyCFM(nn.Module):
         t: torch.Tensor,
         cond: torch.Tensor,
         y_mask: torch.Tensor,
+        style_z: torch.Tensor = None,
     ) -> torch.Tensor:
         x_in = self.target_proj(h_t)
-        t_emb = self.time_emb(t).unsqueeze(-1)  # (B, C, 1)
+        t_vec = self.time_emb(t)  # (B, C)
+        if style_z is not None and self.style_proj is not None:
+            t_vec = t_vec + self.style_proj(style_z.to(t_vec.dtype))
+        t_emb = t_vec.unsqueeze(-1)  # (B, C, 1)
         h = (x_in + cond + t_emb) * y_mask
-        if self.vel_blocks is not None:
+        if self.velocity == "ode":
+            attn_mask = (y_mask.unsqueeze(2) * y_mask.unsqueeze(-1)) if self.ode_attn is not None else None
+            for idx, (block, ada) in enumerate(zip(self.blocks, self.ode_ada)):
+                scale, shift = ada(t_vec).unsqueeze(-1).chunk(2, dim=1)
+                h = (h * (1.0 + scale) + shift) * y_mask
+                h = block(h, y_mask)
+                if idx in self._ode_attn_after:
+                    k = self._ode_attn_after[idx]
+                    y = self.ode_attn_norm[k](h) * y_mask
+                    h = (h + self.ode_attn[k](y, y, attn_mask)) * y_mask
+        elif self.vel_blocks is not None:
             h = self.vel_in(h) * y_mask
             for block in self.vel_blocks:
                 h = block(h, y_mask)
@@ -371,6 +419,7 @@ class ProsodyCFM(nn.Module):
         ctr_weight: float = 1.0,
         h_weight: float = 1.0,
         return_parts: bool = False,
+        style_z: torch.Tensor = None,
     ):
         """
         Optimal-Transport Flow Matching Loss matching generated frames to true decoder_h.
@@ -395,9 +444,15 @@ class ProsodyCFM(nn.Module):
             cond = self.extract_cond(mu_y, h_text_y, tau, dur, y_mask, g=g, mark_y=mark_y, dist_y=dist_y, sem_y=sem_y)
 
             # CFG dropout
+            cfg_mask = torch.ones(B, 1, 1, device=device)
             if self.cfg_dropout > 0.0 and self.training:
                 cfg_mask = (torch.rand(B, 1, 1, device=device) >= self.cfg_dropout).float()
                 cond = cond * cfg_mask
+
+            if style_z is not None and self.training and self.style_dropout > 0.0:
+                style_z = style_z * (torch.rand(B, 1, device=device) >= self.style_dropout).to(style_z.dtype)
+            if style_z is not None:
+                style_z = style_z * cfg_mask.view(B, 1).to(style_z.dtype)
 
             # Time t ~ U(0, 1)
             t = torch.rand(B, device=device)
@@ -410,7 +465,7 @@ class ProsodyCFM(nn.Module):
             h_t = (1.0 - (1.0 - self.sigma_min) * t_expand) * h_0 + t_expand * h_1
             u = (h_1 - (1.0 - self.sigma_min) * h_0) * y_mask
 
-            pred_v = self.forward_velocity(h_t, t, cond, y_mask)
+            pred_v = self.forward_velocity(h_t, t, cond, y_mask, style_z=style_z)
 
             # Loss with optional sample prior_weight
             sample_mask = y_mask if prior_weight is None else y_mask * prior_weight.view(-1, 1, 1).to(y_mask.dtype)
@@ -443,6 +498,7 @@ class ProsodyCFM(nn.Module):
         clause_y: torch.Tensor = None,
         expr: torch.Tensor = None,
         ctr_temperature: float = 1.0,
+        style_z: torch.Tensor = None,
     ):
         """
         Reverse Euler flow integration: (decoder_h (B, 80, T_mel), contour (B, 3, T_mel) in the decoder's scaled units, or None for a model without the head).
@@ -461,8 +517,10 @@ class ProsodyCFM(nn.Module):
 
         if cfg_scale > 0.0:
             cond_null = torch.zeros_like(cond)
+            style_null = torch.zeros_like(style_z) if style_z is not None else None
         else:
             cond_null = None
+            style_null = None
 
         h = torch.randn(B, self.in_channels, T, device=device) * temperature * y_mask
         c = ctr_cond = None
@@ -475,9 +533,9 @@ class ProsodyCFM(nn.Module):
             t_val = i * dt
             t = torch.full((B,), t_val, device=device)
 
-            v_cond = self.forward_velocity(h, t, cond, y_mask)
+            v_cond = self.forward_velocity(h, t, cond, y_mask, style_z=style_z)
             if cfg_scale > 0.0:
-                v_null = self.forward_velocity(h, t, cond_null, y_mask)
+                v_null = self.forward_velocity(h, t, cond_null, y_mask, style_z=style_null)
                 v = (1.0 + cfg_scale) * v_cond - cfg_scale * v_null
             else:
                 v = v_cond
@@ -508,7 +566,8 @@ class ProsodyCFM(nn.Module):
         clause_y: torch.Tensor = None,
         expr: torch.Tensor = None,
         ctr_temperature: float = 1.0,
+        style_z: torch.Tensor = None,
     ) -> torch.Tensor:
         """Dynamic 50 Hz decoder_h (B, 80, T_mel): `sample` without the contour (use `sample` for both). Defaults as in `sample`."""
         return self.sample(mu_y, h_text_y, attn, y_mask, g=g, n_steps=n_steps, cfg_scale=cfg_scale, temperature=temperature, mark_y=mark_y, dist_y=dist_y, sem_y=sem_y,
-                           pause_y=pause_y, clause_y=clause_y, expr=expr, ctr_temperature=ctr_temperature)[0]  # fmt: skip
+                           pause_y=pause_y, clause_y=clause_y, expr=expr, ctr_temperature=ctr_temperature, style_z=style_z)[0]  # fmt: skip

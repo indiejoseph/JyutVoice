@@ -138,7 +138,7 @@ def jyutping_g2p(syllables: Sequence[str], padding: bool = True):
     i = 0
     for g in groups:
         n = len(g)
-        labels = [1] if n == 1 else ([1, 3] if n == 2 else [1] + [2] * (n - 2) + [3])
+        labels = [4] if n == 1 else ([1, 3] if n == 2 else [1] + [2] * (n - 2) + [3])
         for lab, c in zip(labels, word2ph[i : i + n]):
             word_pos.extend([lab] * c)
         lang_ids.extend([0] * sum(word2ph[i : i + n]))

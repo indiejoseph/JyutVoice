@@ -306,6 +306,7 @@ def export_all(tts, prosody, out_dir, add_blank, n_steps, opset, max_tokens, ato
         "add_blank": bool(add_blank),
         "max_tokens": max_tokens,
         "n_vocab": tts.encoder.n_vocab,
+        "word_pos_size": int(tts.encoder.word_pos_emb.num_embeddings),
         "spk_embed_dim": tts.spk_embed_affine_layer.in_features,
         "source": source,
     }  # fmt: skip

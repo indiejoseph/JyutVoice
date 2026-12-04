@@ -113,6 +113,7 @@ class TextMelDataModule(LightningDataModule):
         dur_weight_min_count=0,
         exclude_ids=None,
         spk_override=None,
+        val_ids=None,
     ):
         super().__init__()
 
@@ -189,8 +190,24 @@ class TextMelDataModule(LightningDataModule):
             )
 
         # a fixed seed: every DDP rank calls setup() itself and must get the same split (an unseeded split gives each rank a different
-        # train / validation partition, so validation rows leak into other ranks' training data)
-        ds = ds.train_test_split(test_size=self.hparams.dataset_valid_ratio, seed=self.hparams.seed)
+        # train / validation partition, so validation rows leak into other ranks' training data).
+        # When `val_ids` is set (text file(s) of held-out speaker/group row ids), use that strictly disjoint split instead of random split
+        # and deduplicate validation rows when a source is repeated in `dataset_path`.
+        val_set = load_exclude_ids(self.hparams.get("val_ids"))
+        if val_set:
+            all_ids = column_values(ds, "id")
+            tr_idx, va_idx, seen_va = [], [], set()
+            for i, cid in enumerate(all_ids):
+                if cid in val_set:
+                    if cid not in seen_va:
+                        va_idx.append(i)
+                        seen_va.add(cid)
+                else:
+                    tr_idx.append(i)
+            ds = {"train": ds.select(tr_idx), "test": ds.select(va_idx)}
+            print(f"[TextMelDataModule] val_ids split: {len(tr_idx)} train, {len(va_idx)} unique val ({len(val_set)} listed)")
+        else:
+            ds = ds.train_test_split(test_size=self.hparams.dataset_valid_ratio, seed=self.hparams.seed)
 
         # `exclude_ids` (text files, one row id per line) comes AFTER the split on purpose: every kept row stays on the side of the split it was on without the list, so the
         # validation rows (and the losses) stay comparable with earlier runs; the listed rows just disappear from both sides.

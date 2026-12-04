@@ -158,7 +158,7 @@ The same harness is used for every arm. The model was trained on the same corpus
   and SSML paths are the API's own, and the decoder, vocoder and event library are shared). Caveats: the winrex2 environment has no `tn` (WeTextProcessing), so digits and symbols were not normalised and no
   number sentence was tested; one D-labels SSML render peaks at 0.99 (`ssml_1`, `<prosody rate>`; 2 samples above 0.98, so a loud transient, not clipping; set C's same render peaks at 0.62): worth a listen before any switch.
 
-## Deployment readiness (D-labels, 2026-11-25; nothing deployed, live API untouched)
+## Deployment readiness (D-labels, 2026-11-25; DEPLOYED 2026-11-28 to the CPU and GPU API containers at `LENGTH_SCALE` 1.15)
 
 Checked through two throwaway containers on blackbox (ports 8003 = D-labels, 8004 = set C; the live image `jyutvoice-api:cpu-events-test` with the working tree's `jyutvoice/` and `api/` mounted, so the real text normaliser (`tn` fork) and the new clause-initial 咁 rule were in the path; `REQUIRE_API_KEY=false`, bound to 127.0.0.1; both removed afterwards). Client and outputs: `tmp/sanity_d_labels/http_run.py`, `tmp/sanity_d_labels/http/`.
 

@@ -174,7 +174,12 @@
       <div class="params" style="margin-top:12px;">
         <div class="param"><label for="seed">Seed</label><input type="number" id="seed" min="0" step="1" placeholder="random"></div>
         <div class="param"><label for="speed">Speed</label><input type="number" id="speed" min="0.25" max="4" step="0.05" placeholder="1.0"></div>
-        <div class="param"><label for="flow_steps">Flow steps</label><input type="number" id="flow_steps" min="1" max="50" step="1" placeholder="10"></div>
+        <div class="param"><label for="decoder">Decoder</label>
+          <select id="decoder"><option value="" selected>Default (10-step)</option><option value="cfm">10-step CFM</option><option value="fast">Fast (2-step)</option><option value="contour">Contour (experimental)</option></select></div>
+        <div class="param"><label for="flow_steps">Flow steps</label><input type="number" id="flow_steps" min="1" max="50" step="1" placeholder="10 (fast, contour: 2)"></div>
+        <div class="param"><label for="contour_gain">Contour gain</label><input type="number" id="contour_gain" min="0" max="3" step="0.1" placeholder="1.0"></div>
+        <div class="param"><label for="contour_expressiveness">Contour pitch spread (st)</label><input type="number" id="contour_expressiveness" min="0" max="10" step="0.5" placeholder="none"></div>
+        <div class="param"><label for="min_e_nucleus">Min e length (frames)</label><input type="number" id="min_e_nucleus" min="0" max="6" step="1" placeholder="0 (off)"></div>
         <div class="param"><label for="dp_temperature">Duration noise</label><input type="number" id="dp_temperature" min="0" max="2" step="0.05" placeholder="0.3"></div>
         <div class="param"><label for="prosody_temperature">Prosody noise</label><input type="number" id="prosody_temperature" min="0" max="2" step="0.05" placeholder="0.5"></div>
         <div class="param"><label for="prosody_strength">Prosody amount</label><input type="number" id="prosody_strength" min="0" max="1" step="0.05" placeholder="0.75"></div>
@@ -186,7 +191,7 @@
           <select id="stream"><option value="false" selected>No</option><option value="true">Yes</option></select></div>
       </div>
       <p class="hint" style="margin-top:10px;">Leave a box empty to use the server's default (shown grey). The same seed with the same text, voice and settings gives the same audio again; after each take the seed it used is shown, with a button to keep it.
-      Fewer flow steps are faster but were not quality-checked (only 10 were). Streaming plays each piece as the API finishes it.</p>
+      Fewer flow steps are faster but were not quality-checked (only 10 were). Streaming plays each piece as the API finishes it.<br><b>Decoder.</b> Fast: the distilled 2-step decoder, about 3x faster on the CPU (known defect: on some low voices it can jump an octave in about 1 sentence in 5). Contour (experimental): a contour head sketches the pitch / energy movement of the sentence from its text and a contour-following 2-step decoder renders it; <i>gain</i> multiplies the pitch movement (1.5 was heard as slightly wider, 2.5 as odd) and <i>pitch spread</i> is the target spread in semitones (a calm voice about 2-3, the dramatic narrator 4.5-5). Both only apply with the Contour decoder; it cannot be used with event tags such as &lt;laugh&gt;. <b>Min e length</b> raises the vowel of <i>e</i> before <i>ng</i> / <i>k</i> to at least that many frames (3 or 4 helps zeng / geng / leng heard as <i>i</i>).</p>
     </details>
   </div>
 
@@ -537,7 +542,8 @@ function readSettings() {
   const num = (id, int) => { const v = $(id).value.trim(); if (v === "") return undefined; const x = int ? parseInt(v, 10) : parseFloat(v); return Number.isNaN(x) ? undefined : x; };
   const flag = (id) => { const v = $(id).value; return v === "" ? undefined : v === "true"; };
   return {
-    seed: num("seed", true), speed: num("speed"), flow_steps: num("flow_steps", true),
+    seed: num("seed", true), speed: num("speed"), decoder: $("decoder").value || undefined, flow_steps: num("flow_steps", true),
+    contour_gain: num("contour_gain"), contour_expressiveness: num("contour_expressiveness"), min_e_nucleus: num("min_e_nucleus", true),
     dp_temperature: num("dp_temperature"), prosody_temperature: num("prosody_temperature"), prosody_strength: num("prosody_strength"),
     prosody: flag("prosody"), normalize_text: flag("normalize_text"),
   };

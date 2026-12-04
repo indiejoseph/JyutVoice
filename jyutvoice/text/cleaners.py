@@ -1,6 +1,7 @@
 import re
 from functools import partial
 from jyutvoice.text.mandarin.g2p import g2p as mandarin_g2p
+from jyutvoice.text.cantonese import colloquial
 from jyutvoice.text.cantonese.g2p import g2p as cantonese_g2p
 from jyutvoice.text.english.g2p import g2p as english_g2p
 from jyutvoice.text.english.normalization import normalize as english_normalize
@@ -136,12 +137,18 @@ def clean_text_with_jyutping(runs, lang: str, padding: bool, return_word2ph: boo
     from jyutvoice.text.jyutping_input import jyutping_g2p
 
     norms, parts = [], []
-    for kind, value in runs:
+    for i, (kind, value) in enumerate(runs):
         if kind == "jyutping":
             norms.append(" ".join(value))
             phones, tones, word2ph, word_pos, syllable_pos, lang_ids = jyutping_g2p(value, padding=False)
         elif value.strip():
             norm, phones, tones, word_pos, syllable_pos, lang_ids, word2ph = clean_text(value, lang=lang, padding=False, return_word2ph=True)
+            if i and runs[i - 1][0] == "jyutping" and colloquial.opens_with_title(value):  # zaa1 太 is fed like 查太
+                n = word2ph[0]
+                tones[:n], word_pos[:n] = [2] * n, [3] * n  # taai2, the second character of the name's word
+                prev_p, prev_t, prev_w2p, prev_wp, prev_sp, prev_l = parts[-1]
+                k = prev_w2p[-1]
+                prev_wp[-k:] = [1] * k  # first character of the 2-char name becomes Begin (1)
             norms.append(norm)
         else:
             continue

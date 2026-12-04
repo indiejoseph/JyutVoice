@@ -1,0 +1,144 @@
+# Stage 1 TextEncoder for Set E (~1,400 h real speech: final_v37 1,000h + zjg 137h + MCE 27.6h + EN 159h + CV 74h)
+# with word_pos(5) (0=pad/punct, 1=B, 2=M, 3=E, 4=S), pause_bonus=10, spk_swap_e.npz, and speaker/group-disjoint val_ids_e.txt.
+# Template: @...@ fields filled by scripts/genkai/render_config.py.
+
+n_feats: 80
+n_heads: 4
+p_dropout: 0.1
+filter_channels_dp: 256
+token_frame_rate: 25
+token_mel_ratio: 2
+chunk_size: 25
+num_decoding_left_chunks: -1
+kernel_size: 3
+hidden_channels: 256
+filter_channels: 1024
+
+sample_rate: 24000
+hop_length: 480
+win_length: 1920
+n_fft: 1920
+f_min: 0
+f_max: 8000
+add_blank: true
+bert_dim: 0
+spk_embed_dim: 192
+lang_embed_dim: 32
+
+hift: !new:jyutvoice.hifigan.generator.HiFTGenerator
+  in_channels: 80
+  base_channels: 512
+  nb_harmonics: 8
+  sampling_rate: !ref <sample_rate>
+  nsf_alpha: 0.1
+  nsf_sigma: 0.003
+  nsf_voiced_threshold: 10
+  upsample_rates: [8, 5, 3]
+  upsample_kernel_sizes: [16, 11, 7]
+  istft_params:
+    n_fft: 16
+    hop_len: 4
+  resblock_kernel_sizes: [3, 7, 11]
+  resblock_dilation_sizes: [[1, 3, 5], [1, 3, 5], [1, 3, 5]]
+  source_resblock_kernel_sizes: [7, 7, 11]
+  source_resblock_dilation_sizes: [[1, 3, 5], [1, 3, 5], [1, 3, 5]]
+  lrelu_slope: 0.1
+  audio_limit: 0.99
+  f0_predictor: !new:jyutvoice.hifigan.f0_predictor.ConvRNNF0Predictor
+    num_class: 1
+    in_channels: 80
+    cond_channels: 512
+
+tts: !new:jyutvoice.models.jyutvoice_tts.JyutVoiceTTS
+  encoder: !new:jyutvoice.models.text_encoder.TextEncoder
+    encoder_type: RoPE Encoder
+    encoder_params: !new:omegaconf.DictConfig
+      content:
+        n_feats: !ref <n_feats>
+        n_channels: 192
+        filter_channels: 768
+        filter_channels_dp: !ref <filter_channels_dp>
+        n_heads: 2
+        n_layers: 6
+        kernel_size: 3
+        p_dropout: !ref <p_dropout>
+        gin_channels: !ref <spk_embed_dim>
+        prenet: true
+    n_vocab: 97
+    n_lang: 4
+    n_tone: 11
+    bert_dim: !ref <bert_dim>
+
+  dp: !new:jyutvoice.models.duration_predictor.DurationPredictor
+    in_channels: 192
+    filter_channels: !ref <filter_channels_dp>
+    kernel_size: 3
+    p_dropout: !ref <p_dropout>
+
+  decoder: null
+  spk_embed_dim: !ref <spk_embed_dim>
+  pause_bonus: 10.0
+  optimizer: !name:torch.optim.AdamW
+    lr: @LR@
+    weight_decay: 0.0
+  scheduler: null
+  warmup_steps: 500
+
+data: !new:jyutvoice.data.text_mel_datamodule.TextMelDataModule
+  name: jyutvoice_tts
+  dataset_path:
+@DATASETS@
+  phone_override: @PHONE_OVERRIDE@
+  spk_override: @SPK_OVERRIDE@
+  exclude_ids: @EXCLUDE@
+  val_ids: @VAL_IDS@
+  batch_size: @BATCH@
+  num_workers: @WORKERS@
+  pin_memory: true
+  dataset_valid_ratio: 0.02
+  seed: 42
+  load_durations: false
+  add_blank: !ref <add_blank>
+  n_fft: !ref <n_fft>
+  n_feats: !ref <n_feats>
+  sample_rate: !ref <sample_rate>
+  hop_length: !ref <hop_length>
+  win_length: !ref <win_length>
+  f_min: !ref <f_min>
+  f_max: !ref <f_max>
+  max_duration: null
+  max_text_length: 500
+  bert_dim: !ref <bert_dim>
+
+trainer: !new:lightning.Trainer
+  accelerator: gpu
+  devices: @DEVICES@
+  strategy: @STRATEGY@
+  accumulate_grad_batches: @ACCUM@
+  precision: bf16-mixed
+  max_epochs: @EPOCHS@
+  detect_anomaly: false
+  log_every_n_steps: 50
+  check_val_every_n_epoch: 1
+  num_sanity_val_steps: 0
+  gradient_clip_val: 1.0
+  gradient_clip_algorithm: "norm"
+
+init_ckpt: @INIT@
+
+callbacks:
+  model_checkpoint:
+    _target_: lightning.pytorch.callbacks.ModelCheckpoint
+    dirpath: @OUT@
+    filename: checkpoint_{epoch:03d}
+    monitor: loss/val_epoch
+    verbose: False
+    save_last: true
+    save_top_k: 3
+    mode: "min"
+    auto_insert_metric_name: True
+    save_weights_only: False
+    every_n_epochs: 1
+    save_on_train_epoch_end: null
+
+logger:

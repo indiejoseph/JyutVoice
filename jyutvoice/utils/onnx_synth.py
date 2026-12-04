@@ -173,6 +173,7 @@ class AcousticResult:
     counts: np.ndarray  # (T_text,) frames of every token
     logw: np.ndarray  # (1, 1, T_text) what the duration model predicted
     mu_y_mean: Optional[np.ndarray] = None  # the encoder's mean before ProsodyCFM (None without it)
+    enc_out: Optional[np.ndarray] = None  # (1, C, T_text) the text encoder's states (the contour head's input)
 
 
 class OnnxAcousticModel:
@@ -188,6 +189,7 @@ class OnnxAcousticModel:
         self.prosody = sess(m["prosody_model"]["file"]) if m.get("prosody_model") else None
         self.add_blank = m["add_blank"]
         self.max_tokens = m["max_tokens"]
+        self.word_pos_size = int(m.get("word_pos_size", 4))
         self.default_rounding = m["duration_model"]["rounding"]
         self._punct_ids = punctuation_ids()
         self._rng = np.random.default_rng()
@@ -243,6 +245,11 @@ class OnnxAcousticModel:
         if randn is None:
             randn = lambda shape: self._rng.standard_normal(shape, dtype=np.float32)  # noqa: E731
         spk_embed = np.ascontiguousarray(spk_embed, dtype=np.float32)
+        if self.word_pos_size < 5:
+            # Older 4-tag models (Set C/D) map single-char words (4=S) and punctuation (0) to Begin (1).
+            wp = np.where(word_pos == 4, 1, word_pos)
+            is_punct = np.isin(x, np.asarray(self._punct_ids, dtype=x.dtype))
+            word_pos = np.where(is_punct & (wp == 0), 1, wp)
         ints = {
             "x": x, "x_lengths": np.array([x.shape[1]]), "lang": lang, "tone": tone, "word_pos": word_pos, "syllable_pos": syllable_pos,
         }  # fmt: skip
@@ -268,7 +275,7 @@ class OnnxAcousticModel:
 
         mu_y = expand_frames(mu_x, counts)
         if self.prosody is None or not use_prosody or prosody_strength <= 0.0:
-            return AcousticResult(mu_y, counts, logw)
+            return AcousticResult(mu_y, counts, logw, enc_out=enc_out)
         h_text_y = expand_frames(enc_out, counts)
         tau, dur = phone_position(counts)
         y_mask = np.ones((1, 1, mu_y.shape[-1]), dtype=np.float32)
@@ -278,4 +285,4 @@ class OnnxAcousticModel:
         )[0]  # fmt: skip
         if prosody_strength < 1.0:
             out = mu_y * np.float32(1.0 - prosody_strength) + out * np.float32(prosody_strength)
-        return AcousticResult(out, counts, logw, mu_y_mean=mu_y)
+        return AcousticResult(out, counts, logw, mu_y_mean=mu_y, enc_out=enc_out)

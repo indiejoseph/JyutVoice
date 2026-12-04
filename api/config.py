@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 PRECISIONS = ("fp32", "bf16", "fp16")
-DECODERS = ("cfm", "fast")  # the 10-step CFM flow decoder, or the distilled few-step one
+DECODERS = ("cfm", "fast", "contour")  # the 10-step CFM flow decoder, the distilled few-step one, or the experimental contour-following few-step one
 FAST_STEPS = (1, 2)  # the step counts the fast decoder was evaluated at
 
 
@@ -33,6 +33,11 @@ class APIConfig:
     # not offered (decoder=fast is refused). It costs one more copy of the estimator in memory (about 300 MB). DECODER = which decoder a request without `decoder` uses.
     flow_student: str = os.getenv("FLOW_STUDENT", "")
     decoder: str = os.getenv("DECODER", "cfm")
+    # The contour decoder (request field `decoder: contour`, experimental, docs/intmeanflow-decoder-plan.md sections 7-9): a contour head samples relative F0 / voiced / energy channels from the text and a
+    # contour-following 1-2 step student renders the mel from them. CONTOUR_HEAD = the ProsodyCFM checkpoint with the head (empty: <PRETRAINED_DIR>/contour_head.pt), CONTOUR_STUDENT = the directory with
+    # student_estimator.pt and contour_proj.pt (empty: <PRETRAINED_DIR>/contour_student). Both must exist, or the option is not offered; one more estimator copy in memory (about 300 MB).
+    contour_head: str = os.getenv("CONTOUR_HEAD", "")
+    contour_student: str = os.getenv("CONTOUR_STUDENT", "")
 
     # Where the flow decoder and the vocoder (PyTorch) run: "cpu", "cuda" or "cuda:N" (the GPU image, docker/docker-compose.gpu.yml; the small ONNX acoustic model stays on the CPU).
     # PRECISION: "fp32", or "bf16" / "fp16" to run the flow decoder under torch.autocast (weights stay fp32, the Euler state stays fp32); VOCODER_PRECISION does the same for HiFT.
@@ -105,7 +110,7 @@ class APIConfig:
         if not re.fullmatch(r"cpu|cuda(:\d+)?", self.device):
             raise ValueError(f"DEVICE must be cpu, cuda or cuda:N, not {self.device!r}")
         if self.decoder not in DECODERS:
-            raise ValueError(f"DECODER must be cfm or fast, not {self.decoder!r}")
+            raise ValueError(f"DECODER must be cfm, fast or contour, not {self.decoder!r}")
         if self.fast_flow_steps not in FAST_STEPS:
             raise ValueError(f"FAST_FLOW_STEPS must be 1 or 2, not {self.fast_flow_steps!r}")
         for name in ("precision", "vocoder_precision"):

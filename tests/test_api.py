@@ -176,6 +176,7 @@ def make_service(tmp_path=None, **cfg):
     svc._cache_lock = threading.Lock()
     svc._lock = threading.Lock()
     svc.fast_decoder = None  # the distilled few-step decoder (FLOW_STUDENT): absent unless a test sets one
+    svc.contour_decoder = svc.contour_head = None  # the experimental contour decoder (CONTOUR_HEAD / CONTOUR_STUDENT): absent unless a test sets one
     svc.calls = []
 
     def speaker(payload):
@@ -389,13 +390,14 @@ def test_without_levelling_the_output_is_the_vocoders_own_with_its_old_ceiling(m
     assert torch.equal(svc._synthesise(plan, 1), sine(0.3))
 
 
-def planned(monkeypatch, cfg=None, fast=False, **request):
+def planned(monkeypatch, cfg=None, fast=False, contour=False, **request):
     import numpy as np
 
     import api.service as service
 
     svc = make_service(**(cfg or {}))
     svc.fast_decoder = object() if fast else None
+    svc.contour_decoder = svc.contour_head = object() if contour else None
     svc.acoustic = SimpleNamespace(add_blank=True, max_tokens=100, has_prosody=True)
     monkeypatch.setattr(service, "prepare_text", lambda text, lang, segmentation, normalize, jyutping=False: text)
     monkeypatch.setattr(service, "text_tokens", lambda text, lang, add_blank, jyutping=False: {"x": np.zeros((1, 2 * len(text) + 1), dtype=np.int64)})
@@ -477,7 +479,7 @@ class FakeService:
         return self.loaded
 
     def info(self):
-        return {"duration_model": "flow", "prosody": True, "fast_decoder": True, "decoder": "cfm", "cached_prompts": 2}
+        return {"duration_model": "flow", "prosody": True, "fast_decoder": True, "contour_decoder": False, "decoder": "cfm", "cached_prompts": 2}
 
     def prepare_speech_context(self, request):
         self.requests.append(request)
@@ -519,6 +521,62 @@ def client(monkeypatch):
     return c
 
 
+# ---- the contour decoder option (experimental) ------------------------------------------------------------------------------------------------------------
+
+
+def test_decoder_contour_takes_two_steps_by_default_and_the_contour_settings(monkeypatch):
+    plan = planned(monkeypatch, contour=True, decoder="contour")
+    assert plan.decoder == "contour" and plan.flow_steps == 2 and plan.contour_gain == 1.0 and plan.contour_expressiveness is None
+    plan = planned(monkeypatch, contour=True, decoder="contour", flow_steps=1, contour_gain=1.5, contour_expressiveness=5.0)
+    assert plan.flow_steps == 1 and plan.contour_gain == 1.5 and plan.contour_expressiveness == 5.0
+    for steps in (3, 10):
+        with pytest.raises(ValueError, match="1 or 2"):
+            planned(monkeypatch, contour=True, decoder="contour", flow_steps=steps)
+
+
+def test_decoder_contour_is_refused_without_its_weights_with_events_or_without_prosody(monkeypatch):
+    with pytest.raises(ValueError, match="CONTOUR_HEAD"):
+        planned(monkeypatch, decoder="contour")
+    with pytest.raises(ValueError, match="event tags"):
+        planned(monkeypatch, contour=True, decoder="contour", input="你好<laugh>。")
+    with pytest.raises(ValueError, match="ProsodyCFM"):
+        planned(monkeypatch, contour=True, decoder="contour", prosody=False)
+
+
+def test_the_contour_settings_need_decoder_contour(monkeypatch):
+    with pytest.raises(ValueError, match="only apply with decoder=contour"):
+        planned(monkeypatch, contour=True, contour_gain=1.5)
+    with pytest.raises(ValueError, match="only apply with decoder=contour"):
+        planned(monkeypatch, contour=True, decoder="fast", fast=True, contour_expressiveness=4.0)
+    plan = planned(monkeypatch, contour=True)  # a server that has the contour weights still serves a plain request with the teacher
+    assert plan.decoder == "cfm" and plan.flow_steps == 10
+
+
+def test_the_contour_request_fields_are_checked_and_reach_the_service(client):
+    assert SpeechRequest(input="x").contour_gain is None and SpeechRequest(input="x").contour_expressiveness is None
+    body = {**BODY, "decoder": "contour", "contour_gain": 1.5, "contour_expressiveness": 5}
+    assert client.post("/v1/audio/speech", json=body, headers=AUTH).status_code == 200
+    assert client.fake.requests[-1].decoder == "contour" and client.fake.requests[-1].contour_gain == 1.5
+    assert client.post("/v1/audio/speech", json={**BODY, "decoder": "contour", "contour_gain": 9}, headers=AUTH).status_code == 422
+    assert client.post("/v1/audio/speech", json={**BODY, "decoder": "contour", "contour_expressiveness": -1}, headers=AUTH).status_code == 422
+
+
+def test_a_contour_plan_is_synthesised_with_the_contour_decoder_and_the_head(monkeypatch):
+    import api.service as service
+
+    seen = []
+    svc = make_service()
+    svc.acoustic = svc.hift = None
+    svc.decoder, svc.fast_decoder, svc.contour_decoder, svc.contour_head = "teacher", "student", "contour student", "head"
+    svc.device = torch.device("cpu")
+    monkeypatch.setattr(service, "synthesise_wave", lambda acoustic, decoder, *args, seed, n_timesteps, contour=None, **kwargs: (seen.append((decoder, n_timesteps, contour)) or sine(0.1), {"frames": 1, "t_acoustic": 0.0, "t_vocoder": 0.0}))
+    p = plan_of(1, None)
+    p.decoder, p.flow_steps, p.contour_gain, p.contour_expressiveness = "contour", 2, 1.5, 5.0
+    svc._synthesise(p, 0)
+    svc._synthesise(plan_of(1, None), 0)
+    assert seen == [("contour student", 2, {"head": "head", "gain": 1.5, "expressiveness": 5.0}), ("teacher", 10, None)]
+
+
 AUTH = {"Authorization": f"Bearer {KEY}"}
 BODY = {"input": "你好，我係 Joseph。", "prompt_audio": b64(CLIP)}
 
@@ -528,7 +586,7 @@ def test_root_and_health_need_no_key(client):
     health = client.get("/health")
     assert health.status_code == 200
     assert health.json() == {
-        "status": "healthy", "model_loaded": True, "device": "cpu", "precision": "fp32", "vocoder_precision": "fp32", "duration_model": "flow", "prosody": True, "fast_decoder": True, "decoder": "cfm", "compiled_decoder": False,
+        "status": "healthy", "model_loaded": True, "device": "cpu", "precision": "fp32", "vocoder_precision": "fp32", "duration_model": "flow", "prosody": True, "fast_decoder": True, "contour_decoder": False, "decoder": "cfm", "compiled_decoder": False,
         "cached_prompts": 2, "version": "1.0.0",
     }  # fmt: skip
     client.fake.loaded = False

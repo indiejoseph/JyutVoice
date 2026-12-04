@@ -31,7 +31,7 @@ def bare_service(**cfg):
     svc._cache = OrderedDict()
     svc._cache_lock = threading.Lock()
     svc._lock = threading.Lock()
-    svc.acoustic = svc.decoder = svc.hift = svc.fast_decoder = None
+    svc.acoustic = svc.decoder = svc.hift = svc.fast_decoder = svc.contour_decoder = svc.contour_head = None
     svc.device = torch.device("cpu")
     return svc
 

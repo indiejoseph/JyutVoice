@@ -159,7 +159,7 @@ def insert_events(mu_y: np.ndarray, counts: np.ndarray, x: np.ndarray, events: S
 def synthesise_wave(
     acoustic, decoder, hift, spk_embed: torch.Tensor, c: torch.Tensor, tokens: Dict[str, np.ndarray], *, device, seed: int, n_timesteps: int = 10,
     decoder_dtype: Optional[torch.dtype] = None, vocoder_dtype: Optional[torch.dtype] = None, trim_edges: bool = True,
-    events: Optional[Sequence[Tuple[str, np.ndarray, int]]] = None, **acoustic_kwargs
+    events: Optional[Sequence[Tuple[str, np.ndarray, int]]] = None, contour: Optional[dict] = None, **acoustic_kwargs
 ) -> Tuple[torch.Tensor, dict]:
     """One utterance: tokens (`onnx_synth.text_tokens`) -> waveform (1, T) at 24 kHz, float32, on `device`.
 
@@ -170,6 +170,8 @@ def synthesise_wave(
     for the same seed, its mel does not); `acoustic_kwargs` go to `OnnxAcousticModel.__call__` (length_scale, dp_temperature, ...).
     `decoder_dtype` / `vocoder_dtype` (torch.bfloat16, torch.float16 or None for float32) run the flow decoder / the vocoder under autocast: a gain on a GPU only.
     `events` = [(where, frames, token id)] real event sounds put into the features (`insert_events`).
+    `contour` = {"head": ContourHead, "gain": float, "expressiveness": float | None} (jyutvoice.utils.contour_infer): the contour head samples the relative F0 / voiced / energy channels
+    from the text side and `decoder` (a ContourStudentDecoder) renders the mel from them; needs ProsodyCFM output and cannot be combined with `events`.
     `trim_edges` silences the pad frames before the first and after the last sound, which the decoder renders as a voice-dependent noise floor (heard as a breath at the end of the
     chunk): see jyutvoice.utils.edge_trim. Returns the waveform and {"frames", "trimmed_frames", "t_acoustic", "t_decoder", "t_vocoder"} (frames of the mel; the frames silenced at the
     start and at the end; seconds spent in the acoustic model, in the flow decoder, and in the flow decoder plus vocoder together)."""
@@ -180,12 +182,21 @@ def synthesise_wave(
     if events:  # real event sounds (laugh, throat clear ...) go in after the acoustic model: see insert_events
         mu_np, counts, x_ids = insert_events(mu_np, counts, x_ids, events)
     mu_y = torch.from_numpy(mu_np).to(device)
+    decoder_kw = {}
+    if contour is not None:
+        if events:
+            raise ValueError("the contour decoder cannot be combined with event tags (<laugh> ...)")
+        if res.mu_y_mean is None:
+            raise ValueError("the contour decoder needs the ProsodyCFM output (prosody=true)")
+        decoder_kw["contour"] = contour["head"].sample(
+            tokens["x"], counts, res.enc_out, res.mu_y_mean, spk_embed, acoustic.add_blank, expressiveness=contour.get("expressiveness"), gain=contour.get("gain", 1.0), seed=seed,
+        )  # fmt: skip
     t0 = time.time()
     torch.manual_seed(seed)
     with torch.no_grad():
         with _autocast(device, decoder_dtype):
             mel, _ = decoder(
-                mu=mu_y, mask=torch.ones(1, 1, mu_y.shape[-1], device=device), spks=c, cond=torch.zeros_like(mu_y), n_timesteps=n_timesteps, temperature=1.0, streaming=False,
+                mu=mu_y, mask=torch.ones(1, 1, mu_y.shape[-1], device=device), spks=c, cond=torch.zeros_like(mu_y), n_timesteps=n_timesteps, temperature=1.0, streaming=False, **decoder_kw,
             )  # fmt: skip
         _sync(device)
         t_decoder = time.time() - t0

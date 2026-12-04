@@ -36,6 +36,7 @@ from jyutvoice.text.ssml import MAX_RATE, MIN_RATE, Pause, Speech, is_ssml, pars
 from jyutvoice.text.symbols import symbol_to_id
 from jyutvoice.utils.event_library import EventLibrary
 from jyutvoice.utils.compiled_decoder import DEFAULT_BUCKETS, CompiledCFMDecoder
+from jyutvoice.utils.contour_infer import ContourHead, load_contour_student
 from jyutvoice.utils.onnx_infer import extract_spk_embedding, load_flow_decoder, load_student_decoder, prepare_text, synthesise_wave, to_16k_mono
 from jyutvoice.utils.onnx_synth import OnnxAcousticModel, load_session, text_tokens
 
@@ -93,7 +94,9 @@ class SpeechPlan:
     level_dbfs: Optional[float] = None  # speech RMS to level the output to; None leaves the vocoder's own level (limited at CEILING)
     gain: Optional[float] = None  # set by the first chunk, used by all of them
     lead_ms: int = 0  # silence before the first chunk (an SSML <break> that comes first)
-    decoder: str = "cfm"  # "cfm": the 10-step CFM flow decoder, "fast": the distilled few-step one (TTSService.fast_decoder); flow_steps counts that decoder's steps
+    decoder: str = "cfm"  # "cfm": the 10-step CFM flow decoder, "fast": the distilled few-step one (TTSService.fast_decoder), "contour": the contour-following few-step one; flow_steps counts that decoder's steps
+    contour_gain: float = 1.0  # decoder == "contour": multiplier of the sampled F0 movement
+    contour_expressiveness: Optional[float] = None  # decoder == "contour": target F0 sd in semitones (None: no target)
 
 
 def _split_prepared(text: str, tokens_of, max_tokens: int) -> List[Tuple[str, Dict[str, np.ndarray]]]:
@@ -141,7 +144,8 @@ class TTSService:
         )  # fmt: skip
         self.decoder, self.spk_affine = load_flow_decoder(configs, os.path.join(cfg.pretrained_dir, "flow_decoder.pt"), self.device)
         self.fast_decoder = self._load_fast_decoder()
-        self.compiled_decoder = self.device.type == "cuda" and cfg.compile_decoder  # after the fast decoder: it deep-copies the eager decoder first
+        self.contour_head, self.contour_decoder = self._load_contour()
+        self.compiled_decoder = self.device.type == "cuda" and cfg.compile_decoder  # after the fast and contour decoders: they deep-copy the eager decoder first
         if self.compiled_decoder:
             buckets = tuple(int(b) for b in cfg.compile_buckets.split(",") if b.strip()) or DEFAULT_BUCKETS
             self.decoder = CompiledCFMDecoder(self.decoder, _DTYPES[cfg.precision], buckets=buckets)
@@ -172,6 +176,24 @@ class TTSService:
         logger.info("fast decoder: %s loaded in %.1f s (default %s, %d steps)", path, time.time() - t0, cfg.decoder, cfg.fast_flow_steps)
         return fast
 
+    def _load_contour(self):
+        """(ContourHead, ContourStudentDecoder) from CONTOUR_HEAD / <pretrained_dir>/contour_head.pt and CONTOUR_STUDENT / <pretrained_dir>/contour_student, or (None, None) when they are not there. A path that was
+        set explicitly (or DECODER=contour) but does not exist stops the start, as for the fast decoder."""
+        cfg = self.cfg
+        head_path = cfg.contour_head or os.path.join(cfg.pretrained_dir, "contour_head.pt")
+        student_dir = cfg.contour_student or os.path.join(cfg.pretrained_dir, "contour_student")
+        have = os.path.exists(head_path) and os.path.exists(os.path.join(student_dir, "student_estimator.pt")) and os.path.exists(os.path.join(student_dir, "contour_proj.pt"))
+        if not have:
+            if cfg.contour_head or cfg.contour_student or cfg.decoder == "contour":
+                raise FileNotFoundError(f"the contour decoder files do not exist (CONTOUR_HEAD {head_path}, CONTOUR_STUDENT {student_dir}: student_estimator.pt and contour_proj.pt)")
+            logger.info("contour decoder: not offered (no %s / %s)", head_path, student_dir)
+            return None, None
+        t0 = time.time()
+        head = ContourHead(head_path, self.device)
+        student = load_contour_student(self.decoder, student_dir, self.device)
+        logger.info("contour decoder: %s + %s loaded in %.1f s (experimental, opt-in)", head_path, student_dir, time.time() - t0)
+        return head, student
+
     def _warmup(self) -> None:
         """One short synthesis: loads the pydips model and the WeTextProcessing graphs, and warms ONNX Runtime and PyTorch, so the first request is not slow."""
         t0 = time.time()
@@ -192,6 +214,11 @@ class TTSService:
                 self.acoustic, self.fast_decoder, self.hift, spk, c, plan.chunks[0].tokens, device=self.device, seed=0, n_timesteps=1, decoder_dtype=_DTYPES[self.cfg.precision],
                 vocoder_dtype=_DTYPES[self.cfg.vocoder_precision],
             )  # fmt: skip
+        if self.contour_decoder is not None:
+            synthesise_wave(
+                self.acoustic, self.contour_decoder, self.hift, spk, c, plan.chunks[0].tokens, device=self.device, seed=0, n_timesteps=2, decoder_dtype=_DTYPES[self.cfg.precision],
+                vocoder_dtype=_DTYPES[self.cfg.vocoder_precision], contour={"head": self.contour_head, "gain": 1.0, "expressiveness": None},
+            )  # fmt: skip
         logger.info("warm-up done in %.1f s", time.time() - t0)
 
     def is_loaded(self) -> bool:
@@ -202,7 +229,7 @@ class TTSService:
             cached = len(self._cache)
         return {
             "device": str(self.device), "precision": self.cfg.precision, "vocoder_precision": self.cfg.vocoder_precision,
-            "duration_model": self.acoustic.dp_kind, "prosody": self.acoustic.has_prosody, "fast_decoder": self.fast_decoder is not None, "decoder": self.cfg.decoder, "compiled_decoder": getattr(self, "compiled_decoder", False), "cached_prompts": cached,
+            "duration_model": self.acoustic.dp_kind, "prosody": self.acoustic.has_prosody, "fast_decoder": self.fast_decoder is not None, "contour_decoder": self.contour_decoder is not None, "decoder": self.cfg.decoder, "compiled_decoder": getattr(self, "compiled_decoder", False), "cached_prompts": cached,
         }  # fmt: skip
 
     # ---- the reference voice ------------------------------------------------------------------------------------------------------------------------
@@ -330,7 +357,7 @@ class TTSService:
     def _defaults(self) -> dict:
         cfg = self.cfg
         return {
-            "decoder": cfg.decoder, "flow_steps": cfg.fast_flow_steps if cfg.decoder == "fast" else cfg.flow_steps, "length_scale": cfg.length_scale, "dp_temperature": cfg.dp_temperature,
+            "decoder": cfg.decoder, "flow_steps": cfg.fast_flow_steps if cfg.decoder in ("fast", "contour") else cfg.flow_steps, "contour_gain": 1.0, "contour_expressiveness": None, "length_scale": cfg.length_scale, "dp_temperature": cfg.dp_temperature,
             "dp_pause_temperature": cfg.dp_pause_temperature, "prosody_temperature": cfg.prosody_temperature, "prosody_strength": cfg.prosody_strength, "min_e_nucleus": cfg.min_e_nucleus,
             "use_prosody": self.acoustic.has_prosody, "seed": 0, "trim_edges": cfg.trim_edges,
             "level_dbfs": cfg.output_level_dbfs if cfg.normalize_loudness else None,
@@ -399,7 +426,7 @@ class TTSService:
         settings = self._defaults()
         if request.decoder is not None and request.decoder != settings["decoder"]:
             settings["decoder"] = request.decoder
-            settings["flow_steps"] = self.cfg.fast_flow_steps if request.decoder == "fast" else self.cfg.flow_steps  # each decoder's own default step count
+            settings["flow_steps"] = self.cfg.fast_flow_steps if request.decoder in ("fast", "contour") else self.cfg.flow_steps  # each decoder's own default step count
         if request.flow_steps is not None:
             settings["flow_steps"] = request.flow_steps
         if settings["decoder"] == "fast":
@@ -407,6 +434,21 @@ class TTSService:
                 raise ValueError("decoder=fast is not available on this server: it has no fast decoder weights (FLOW_STUDENT, or flow_student.pt in the pretrained directory)")
             if settings["flow_steps"] not in FAST_STEPS:
                 raise ValueError(f"decoder=fast takes flow_steps 1 or 2, not {settings['flow_steps']}")
+        if settings["decoder"] == "contour":
+            if self.contour_decoder is None:
+                raise ValueError("decoder=contour is not available on this server: it has no contour head / student weights (CONTOUR_HEAD, CONTOUR_STUDENT, or contour_head.pt and contour_student/ in the pretrained directory)")
+            if settings["flow_steps"] not in FAST_STEPS:
+                raise ValueError(f"decoder=contour takes flow_steps 1 or 2, not {settings['flow_steps']}")
+            if request.prosody is False or not self.acoustic.has_prosody:
+                raise ValueError("decoder=contour needs ProsodyCFM (prosody=false, or a model exported without it, is not possible)")
+            if has_events(request.input):
+                raise ValueError("decoder=contour cannot be combined with event tags (<laugh> ...)")
+            if request.contour_gain is not None:
+                settings["contour_gain"] = request.contour_gain
+            if request.contour_expressiveness is not None:
+                settings["contour_expressiveness"] = request.contour_expressiveness
+        elif request.contour_gain is not None or request.contour_expressiveness is not None:
+            raise ValueError("contour_gain / contour_expressiveness only apply with decoder=contour")
         if request.speed is not None:
             settings["length_scale"] = self.cfg.length_scale / request.speed
         if request.dp_temperature is not None:
@@ -465,11 +507,12 @@ class TTSService:
         with self._lock:
             t0 = time.time()
             wav, info = synthesise_wave(
-                self.acoustic, self.fast_decoder if plan.decoder == "fast" else self.decoder, self.hift, plan.spk_embed, plan.c, chunk.tokens, device=self.device, seed=plan.seed + index,
+                self.acoustic, {"fast": self.fast_decoder, "contour": self.contour_decoder}.get(plan.decoder, self.decoder), self.hift, plan.spk_embed, plan.c, chunk.tokens, device=self.device, seed=plan.seed + index,
                 n_timesteps=plan.flow_steps,
                 length_scale=plan.length_scale if chunk.length_scale is None else chunk.length_scale, dp_temperature=plan.dp_temperature, dp_pause_temperature=plan.dp_pause_temperature,
                 prosody_temperature=plan.prosody_temperature, prosody_strength=plan.prosody_strength, use_prosody=plan.use_prosody, min_e_nucleus=plan.min_e_nucleus, decoder_dtype=_DTYPES[self.cfg.precision],
                 vocoder_dtype=_DTYPES[self.cfg.vocoder_precision], trim_edges=plan.trim_edges, events=events,
+                contour={"head": self.contour_head, "gain": plan.contour_gain, "expressiveness": plan.contour_expressiveness} if plan.decoder == "contour" else None,
             )  # fmt: skip
         wav = self._level(plan, wav.float().cpu())
         if chunk.volume_db:  # after the levelling (whose gain comes from the first chunk, volume included, would undo it); lowered, never flattened, at the ceiling

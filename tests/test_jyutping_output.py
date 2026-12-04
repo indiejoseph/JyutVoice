@@ -18,6 +18,7 @@ pytest.importorskip("nltk")
 from jyutvoice.text import cleaners
 from jyutvoice.text import jyutping_input as ji
 from jyutvoice.text import jyutping_output as jo
+from jyutvoice.text.cantonese import colloquial
 
 try:
     cleaners.clean_text("Zoom", "en")
@@ -99,3 +100,40 @@ def test_a_year_is_read_with_luk6_not_luk1():
     """二零 二六年 (2026年 after text normalisation) and 四六: ToJyutping reads 六 luk1 inside 二六 / 四六, the front end corrects it."""
     assert [t["jyutping"] for t in jo.text_readings("二零 二六年")] == ["ji6", "ling4", "ji6", "luk6", "nin4"]
     assert [t["jyutping"] for t in jo.text_readings("一九 四六年")] == ["jat1", "gau2", "sei3", "luk6", "nin4"]
+
+
+# `<phoneme>` on a surname (or a typed syllable) hides the name from the readings rules: a 太 on its own right after it, at the end of its clause, is still "Mrs" (taai2)
+def _fed(text):
+    _, phones, tones, word_pos, syllable_pos, _ = cleaners.clean_text(text, "yue", padding=False, jyutping=True)
+    return phones, tones, word_pos, syllable_pos
+
+
+@pytest.mark.parametrize("text", ["zaa1 太 !", "zaa1 太", "zaa1 太 ， 好 耐 冇 見", "好 耐 冇 見 喇 ， zaa1 太 ！"])
+def test_tai_alone_after_a_typed_syllable_reads_taai2(text):
+    tokens = jo.text_readings(text)
+    assert [t for t in tokens if t["text"] == "太"] == [tok("太", "zh", "taai2")]
+
+
+def test_the_typed_surname_and_tai_are_fed_like_the_plain_word():
+    """好耐冇見喇，zaa1 太！ must give the model what 查太 gives it with 查 read zaa1: same phones, tones and word boundaries."""
+    plain_phones, plain_tones, plain_pos, plain_syl = _fed("查太 !")
+    phones, tones, word_pos, syllable_pos = _fed("zaa1 太 !")
+    assert phones == _fed("zaa1 taai2 !")[0]
+    assert tones == [1] * 2 + [2] * 3 + [0]
+    assert (word_pos, syllable_pos) == (plain_pos, plain_syl)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("zaa1 太 好 耐 冇 見", ["taai3"]), ("zaa1 ， 太 !", ["taai3"]), ("太 ， zaa1", ["taai3"]), ("zaa1 太太 !", ["taai3", "taai2"]),
+    ("太 !", ["taai3"]), ("好 太 !", ["taai3"]), ("zaa1 好 太 !", ["taai3"]),
+])
+def test_other_tai_after_or_without_a_typed_syllable_keeps_its_reading(text, expected):
+    tokens = jo.text_readings(text)
+    assert [t["jyutping"] for t in tokens if t["text"] == "太"] == expected
+    assert _fed(text)[:2] == ji.jyutping_g2p([t["jyutping"] or t["text"] for t in tokens], padding=False)[:2]  # and the model is fed the same
+
+
+def test_the_title_rules_are_off_with_the_colloquial_switch(monkeypatch):
+    monkeypatch.setattr(colloquial, "COLLOQUIAL_READINGS", False)
+    assert [t["jyutping"] for t in jo.text_readings("zaa1 太 !")][:2] == ["zaa1", "taai3"]
+    assert [t["jyutping"] for t in jo.text_readings("陳太")] == ["can4", "taai3"]

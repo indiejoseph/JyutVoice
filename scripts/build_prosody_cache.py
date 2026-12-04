@@ -54,6 +54,7 @@ def main():
     ap.add_argument("--max-rows", type=int, default=0, help="testing: first N rows of each split")
     ap.add_argument("--dataset-path", nargs="+", help="use these datasets (globs allowed) instead of the config's data.dataset_path, e.g. one cache per kind of row")
     ap.add_argument("--contours", action="store_true", help="also store the three relative contour channels per row (ctr, ctr_sd), from the row's own audio; rows without audio get none")
+    ap.add_argument("--with-text", action="store_true", help="also store id, text, lang, word2ph per row (lightweight metadata for SemanticEncoder / Arm E2)")
     ap.add_argument("--workers", type=int, default=4, help="loader workers (with --contours they run pyworld: about 18x real time per core)")
     a = ap.parse_args()
     if a.contours:
@@ -73,16 +74,21 @@ def main():
     if a.dataset_path:
         dm.hparams.dataset_path = [os.path.expanduser(p) for p in a.dataset_path]
     dm.setup()
+    if not a.contours:
+        for ds in (dm.trainset, dm.validset):
+            if "audio" in ds.dataset.column_names:
+                ds.dataset = ds.dataset.remove_columns(["audio"])
     out = {"train": [], "valid": [], "meta": {"config": a.config, "ckpt": a.ckpt, "pause_bonus": float(getattr(tts, "pause_bonus", 0.0)), "exclude_ids": dm.hparams.get("exclude_ids"), "spk_override": dm.hparams.get("spk_override")}}
     t0 = time.time()
     for split, ds in (("train", dm.trainset), ("valid", dm.validset)):
         n = min(len(ds), a.max_rows) if a.max_rows else len(ds)
         sub = torch.utils.data.Subset(ds, range(n))
-        if a.contours:
+        if a.contours or a.with_text:
             ds.return_extras = True
+        if a.contours:
             ds.audio_transform = contour_transform  # in the loader workers
         for bi, b in enumerate(DataLoader(sub, batch_size=16, shuffle=False, num_workers=a.workers, collate_fn=TextMelBatchCollate())):
-            extras = b.pop("extras", None) if a.contours else None
+            extras = b.pop("extras", None) if (a.contours or a.with_text) else None
             b = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in b.items()}
             with torch.no_grad():
                 _, _, attn = tts(x=b["x"], x_lengths=b["x_lengths"], y=b["y"], y_lengths=b["y_lengths"], lang=b["lang"], tone=b["tone"], word_pos=b["word_pos"],
@@ -100,6 +106,12 @@ def main():
                 }  # fmt: skip
                 if a.contours:
                     row.update(chead.row_fields(extras[i]["audio"], ty))
+                if a.with_text and extras is not None and extras[i] is not None:
+                    row["id"] = extras[i].get("id")
+                    row["text"] = extras[i].get("text")
+                    row["lang"] = extras[i].get("lang")
+                    w2p = extras[i].get("word2ph")
+                    row["word2ph"] = torch.tensor(w2p, dtype=torch.int16) if w2p is not None else None
                 out[split].append(row)
             if bi % 20 == 0:
                 print(f"{split}: {len(out[split])}/{n} rows ({time.time() - t0:.0f} s)", flush=True)

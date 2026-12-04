@@ -295,6 +295,12 @@ def test_only_the_models_settings_are_forwarded(pg, stub):
     assert sent["model"] == "jyutvoice" and sent["format"] == "wav"
 
 
+def test_the_decoder_and_contour_settings_are_forwarded(pg, stub):
+    pg.post({"text": "你好", "voice_id": "yue-low-1", "seed": 1, "decoder": "contour", "contour_gain": 1.5, "contour_expressiveness": 5.0, "min_e_nucleus": 3})
+    sent = stub.requests[0]["json"]
+    assert (sent["decoder"], sent["contour_gain"], sent["contour_expressiveness"], sent["min_e_nucleus"]) == ("contour", 1.5, 5.0, 3)
+
+
 def test_unset_settings_are_left_to_the_api_defaults(pg, stub):
     pg.post({"text": "你好", "voice_id": "yue-low-1", "seed": 1, "speed": None, "flow_steps": None})
     assert not {"speed", "flow_steps", "prosody", "dp_temperature"} & set(stub.requests[0]["json"])

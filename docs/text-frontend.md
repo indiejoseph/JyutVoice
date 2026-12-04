@@ -48,8 +48,8 @@ readings: a stand-in that makes every character its own word biased an earlier s
   rule turns luk1 into luk6. Checked: over the 2,415 characters of HKCanCor, and over numeral strings up to 3 long, numeral + unit pairs and every four-digit year, no other context of 六
   or of any numeral differs from its single-character reading.
   Polyphone 長 (2026-11-28, user report: 行長 came out `haang4 coeng4`): zoeng2 = head / elder / to grow, coeng4 = long. ToJyutping has no entry for 行長 and reads many titles
-  (廠長 組長 館長 區長 縣長 團長 營長 連長 軍長 鎮長 鄉長 場長 台長 艇長 族長 園長 ...) and 長兄 長高 長得 長滿 with coeng4, and a 長 that pydips cuts off its neighbour (佢係長女 -> 長 | 女,
-  小朋友長高咗 -> 長 | 高咗) is read alone. Rules: word entries (行長 行長們 長兄 長高 長得 長滿 場長), a title-unit rule (`TITLE_UNITS` before a word-final 長 or 長們), and a lone-長 rule before
+  (廠長 組長 館長 區長 縣長 團長 營長 連長 軍長 鎮長 鄉長 場長 台長 艇長 族長 園長 所長 艙長 倉長 堂長 幫長 ...) and 長兄 長高 長得 長滿 with coeng4, and a 長 that pydips cuts off its neighbour (佢係長女 -> 長 | 女,
+  小朋友長高咗 -> 長 | 高咗) is read alone. Rules: word entries (行長 行長們 長兄 長高 長得 長滿 場長, plus HK place names 小瀝源 東平洲 汀九 汀角 馬頭涌 鯉魚門), a suffix rule for prefixed bank presidents (`*行長 / *行長們` -> `hong4 zoeng2` on the suffix only: 副行長 分行行長 ...), a title-unit rule (`TITLE_UNITS` before a word-final 長 or 長們), and a lone-長 rule before
   `ZOENG2_NEXT` (`^長[官子老女孫輩者幼進高大出滿兄]` -> zoeng2). The "long" words (長短 長洲 長途 長期 擅長 最長 好長 ...) and the titles ToJyutping already reads right (校長 市長 局長 ...)
   are untouched (tests in `tests/test_colloquial.py`). Not covered: 所長 / 總長 (both readings are real), 艙長 倉長 堂長 幫長 (unattested), 長相 (zoeng2 soeng3?), tone of 女 in a split 長 | 女 (neoi5 vs neoi2),
   and the other polyphones (行 in 分行 / 央行 is read hong2, 處長 cyu3).

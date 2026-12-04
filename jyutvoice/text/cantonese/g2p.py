@@ -141,9 +141,9 @@ def g2p(
         if len(word) == 0:
             continue
         elif len(word) == 1:
-            ws_labels.append(1)  # Begin
+            ws_labels.append(0 if word in punctuations else 4)  # 0=punct, 4=Single-char word (S)
         elif len(word) == 2:
-            ws_labels.extend([1, 3])  # End
+            ws_labels.extend([1, 3])  # Begin, End
         elif len(word) > 2:
             ws_labels.extend([1] + [2] * (len(word) - 2) + [3])  # Begin, Middle, End
 

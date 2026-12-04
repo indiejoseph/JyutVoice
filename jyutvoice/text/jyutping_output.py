@@ -6,6 +6,7 @@ the per-character overrides), not a second opinion. English words have no Jyutpi
 """
 from typing import Dict, List, Optional
 
+from jyutvoice.text.cantonese import colloquial
 from jyutvoice.text.cleaners import clean_text
 from jyutvoice.text.jyutping_input import apply_slang, split_runs
 from jyutvoice.text.symbols import punctuations
@@ -38,11 +39,15 @@ def _run_readings(run: str, lang: str) -> List[dict]:
 def text_readings(prepared: str, lang: str = "yue") -> List[dict]:
     """`prepared` -> [{"text", "kind", "jyutping"}]; kind is "zh" (jyutping = the reading), "jyutping" (a syllable typed in the text, kept), "en" (a word, no jyutping) or "mark"."""
     tokens: List[dict] = []
-    for kind, value in split_runs(apply_slang(prepared)):
+    runs = split_runs(apply_slang(prepared))
+    for i, (kind, value) in enumerate(runs):
         if kind == "jyutping":
             tokens += [_token(s, "jyutping", s) for s in value]
         elif value.strip():
-            tokens += _run_readings(value, lang)
+            run = _run_readings(value, lang)
+            if i and runs[i - 1][0] == "jyutping" and colloquial.opens_with_title(value):  # as clean_text feeds it
+                run[0]["jyutping"] = "taai2"
+            tokens += run
     return tokens
 
 

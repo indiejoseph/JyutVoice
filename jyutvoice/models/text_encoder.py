@@ -392,7 +392,7 @@ class TextEncoder(nn.Module):
         self.tone_emb = nn.Embedding(n_tone, self.n_channels)
         nn.init.normal_(self.tone_emb.weight, 0.0, self.n_channels**-0.5)
 
-        self.word_pos_emb = nn.Embedding(4, self.n_channels)  # Word positions [0-3]
+        self.word_pos_emb = nn.Embedding(5, self.n_channels)  # Word positions [0=pad/punct, 1=B, 2=M, 3=E, 4=S]
         nn.init.normal_(self.word_pos_emb.weight, 0.0, self.n_channels**-0.5)
 
         self.syllable_pos = nn.Embedding(4, self.n_channels)  # Syllable positions [0-3]
@@ -451,11 +451,16 @@ class TextEncoder(nn.Module):
         # A checkpoint from before English stress had tone ids of its own (7 rows: pad + 6 Cantonese tones) loads into the larger table: its rows are
         # kept, the new ones keep their initialisation.
         # The same for the symbol table when event tokens were appended (97 -> 102 rows, docs/control-tags.md).
-        for name, table in (("tone_emb", self.tone_emb), ("emb", self.emb)):
+        for name, table in (("tone_emb", self.tone_emb), ("emb", self.emb), ("word_pos_emb", self.word_pos_emb)):
             key = prefix + name + ".weight"
             w = state_dict.get(key)
             if w is not None and w.shape[0] < table.num_embeddings and w.shape[1:] == table.weight.shape[1:]:
-                state_dict[key] = torch.cat([w, table.weight.detach()[w.shape[0] :].to(w.dtype)])
+                if name == "word_pos_emb" and w.shape[0] == 4 and table.num_embeddings == 5:
+                    # Single-char words (4=S) used to share Begin (1=B): warm-start row 4 from row 1.
+                    extra = w[1:2].clone()
+                else:
+                    extra = table.weight.detach()[w.shape[0] :].to(w.dtype)
+                state_dict[key] = torch.cat([w, extra])
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(self, x, x_lengths, lang, tone, word_pos, syllable_pos, g, bert=None):

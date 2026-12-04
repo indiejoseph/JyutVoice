@@ -233,6 +233,109 @@ CER and timbre are unchanged (all pass). The speed gate fails in this run only b
 
 **Verdict.** Production-style `mu` is not the cause of the DNSMOS gap: the 2-step student does not change (CI contains 0), the 1-step student gains at most +0.018 and still fails the -0.05 gate. Both fine-tunes make the audio darker (the worst voice goes from +1.1 dB to -1.1 .. -1.5 dB) and 0.5-0.9 dB quieter than the teacher, which fails the level gate that the current student passes. Neither replaces the current S1 student; the 2-step student stays the default. The high-band weight (`HF 1`) did what it was built for in the cache eval but over-corrects on the audio. If the gap is to be closed, the cause is still open; untested candidates are the vocoder step (HiFT sees a slightly different mel), the evaluation text mix, and a loss on the vocoded signal. More data of this kind is unlikely to do it (two arms, 8,000 steps each, no gain).
 
-Files: `tmp/fasttest/out_ft_{a,b}/` (renders, `dnsmos.json`, `asr.json`), `tmp/fasttest/score_out_ft_{a,b}.txt`, `tmp/pred/ft_{a,b}_evals.txt`; Genkai `$ZR/s1/runs/s1_ft_{a,b}/student_estimator.pt`.
+Files: `tmp/fasttest/out_ft_{a,b}/` (renders, `dnsmos.json`, `asr.json`), `tmp/fasttest/score_out_ft_{a,b}.txt`, `tmp/pred/ft_{a,b}_evals.txt`; the two fine-tuned students' weights were deleted on 2026-11-28 (only `run_000.json` is kept in Genkai `$ZR/s1/runs/s1_ft_{a,b}/`).
 
 **Deployed (2026-11-28):** the current S1 student (`s1_lr1e5`, 2 steps) is served by the CPU and GPU API containers as the opt-in `decoder: fast` (default stays `cfm`; `flow_student.pt` in the mounted `pretrained_models/`). Default requests are byte-identical to before, apart from the 行長 / 長 reading fixes of the same rollout. Warm, 5.6 s of audio, one request at a time: CPU 5.14 s (cfm, 10 steps) -> 1.63 s (fast, 2 steps) / 1.42 s (1 step); GPU bf16 0.46 s -> 0.16 s / 0.12 s. Not deployed: the contour head (torch-only) and the S2 / S3 students.
+
+## 9. End-to-end contour test on real text, and an octave defect of the speed students (2026-11-28)
+
+**Setup** (`scripts/render_contour_e2e.py`, `scripts/eval_contour_e2e.py`; renders in `tmp/e2e/run2`). Real text -> the service's front end and the D-labels acoustic ONNX model (so `mu` is what production feeds the decoder) -> a contour sampled by the trained contour head (section 7.1; no speaker input) -> T2 (`s2_b2`, 10 steps, CFG 0.7) or an S3 student (`s3_a`, `s3_b`, 2 steps) -> HiFT, next to the production teacher (`cfm10`) on the same `mu`, x-vector and seed. 12 Cantonese sentences per voice; F0 = pyworld DIO (octave claims below were also checked with pyin). `t2_off` (no contour passed) reproduces `cfm10` exactly (register 0.00 st, F0 sd 2.43 / 1.78 against 2.43 / 1.80), so the pipeline is the production path.
+
+**Pitch range on the flat voices** (output F0 sd in semitones; contour sd = what the head sampled; the actor's own clip is 4.9 st, a decoder run with the actor's x-vector gives 5-6):
+
+| condition | yue-low-2 out / contour sd / corr | yue-high-2 out / contour sd / corr |
+|---|---|---|
+| production, no contour | 1.80 | 2.43 |
+| T2, no expressiveness target | 1.97 / 3.08 / 0.69 | 2.39 / 3.02 / 0.70 |
+| T2, target 4.5 st | 2.03 / 3.43 / 0.66 | 2.44 / 3.39 / 0.73 |
+| T2, target 6 st, gain 1.5 | 2.43 / 5.92 / 0.76 | 2.88 / 5.86 / 0.78 |
+| T2, target 6 st, gain 2.5 | 2.75 / 7.78 / 0.79 | 3.31 / 7.71 / 0.81 |
+| S3 `b`, 2 steps, target 6, gain 1.5 | 2.33 / 5.92 / 0.75 | 2.82 / 5.86 / 0.79 |
+| S3 `b`, 2 steps, target 6, gain 2.5 | 2.58 / 7.78 / 0.80 | 3.16 / 7.71 / 0.82 |
+
+Reading: the contour path works mechanically (register within -0.7 .. +0.3 st of production on every contour condition, shape correlation 0.7-0.8, S3 reproduces T2 within 0.1-0.2 st) but it does **not** give a flat voice dramatic delivery: the decoder returns only 36-50% of the contour's range (gate 3 asked 0.80-1.15, fails), and even a contour of 7.8 st sd gives 2.6-3.3 st on the flat voices, against the actor's 4.9. The head also undershoots its own target (target 6 -> contour sd 4.1-4.3 at gain 1). **Heard** (blind page `tmp/listen_e2e`, block A, 8 items, 3 renders each: production / contour gain 1.5 / contour gain 2.5): most natural = production 5, gain 1.5 two, gain 2.5 one; widest = gain 1.5 three, gain 2.5 two, production two (one blank); odd one out = gain 2.5 in 5 items (all 4 `yue-high-2` items), none in 3. So gain 2.5 is audibly wrong, gain 1.5 is at best mildly wider and not preferred over production: the contour rendering is not yet a win. Untested hypothesis for the compression: S2 was trained on `mu` from real speech tokens, which already carries the clip's pitch, so the adapter only learned corrections; with the flat `mu` the text side produces, the contour has little to push against. A direct test is an S2 run whose `mu` comes from the acoustic model for the clip's own text (real mel as target, real contour as input).
+
+**Defect found in the S1 speed students (the opt-in `decoder: fast` deployed 2026-11-28).** On the six voices x 38 sentences of the S1 gate renders (`tmp/fasttest/out_d_full`), the live S1 student renders `yue-low-2` an octave higher than the teacher in **8 of 38 clips (21%)**, at 1 and at 2 steps (median F0 about 222 Hz against 114-136 Hz; DIO and pyin agree; the same sentences every time). The other five voices: 0 of 38; the teacher at 5 steps: 0 of 228. The S3 students without a contour show the same jumps on the same voice (3 of 12 clips, register +2.7 st on average); with a contour passed the jump is gone (register -0.5 st), i.e. the contour anchors the pitch. Why the S1 gates missed it: they measure CER, DNSMOS, timbre, brightness and level, none of which sees F0. The cause is not located (the student's mel feeding HiFT's F0 predictor is the likely path). **Confirmed by ear** (blind page `tmp/listen_e2e`, block B, 2026-11-28): on the 4 jumped clips (sids 4, 5, 9, 15) the listener picked the S1 render as the higher voice every time and said it was not the same person (4/4); on the 2 control clips (sids 0, 7) both renders were heard as the same pitch and the same person (2/2).
+
+### 9.1 Probe: is the compression caused by `mu`? (2026-11-29; `scripts/probe_s2_mu.py`, `scripts/genkai/s2_mu_probe.sh`, Genkai job 7719515, 8 min)
+
+**Question.** The untested explanation in section 9 was: S2 was trained on `mu` from real speech tokens (which already carries the clip's pitch), so its adapter only learned corrections, and with the flat `mu` the acoustic model produces the contour has little to push against. Retraining S2 on acoustic-model `mu` is only worth it if switching the `mu` source costs real contour-following.
+
+**Setup.** 24 held-out narrator clips (`cache_zjgc0.pt` valid rows, F0 sd >= 4.5 st, 150-450 frames), decoded by T2 (`s2_b2`, 10 steps, CFG 0.7, same noise) for the six evaluation voices, with the clip's REAL contour in every contour condition. Only `mu` changes: `real` = the clip's own real-token decoder_h; `pred` = decoder_h sampled by ProsodyCFM for the clip's text and real durations with the TARGET voice's speaker vector (the production situation); `own` = the same with the clip's own (narrator) speaker vector. `sd_ratio` = F0 sd of the vocoded output / F0 sd of the real contour (S2 gate 0.80-1.15). 144 renders per condition.
+
+| condition | mu | contour | all voices | yue-high-2 | yue-low-2 |
+|---|---|---|---|---|---|
+| real_none | real | none | 0.89 | 0.90 | 0.65 |
+| real_ctr | real | real | 0.93 | 0.83 | 0.70 |
+| pred_none | ProsodyCFM, target voice | none | 0.80 | 0.74 | 0.53 |
+| pred_ctr | ProsodyCFM, target voice | real | 0.85 | 0.75 | 0.59 |
+| own_ctr | ProsodyCFM, narrator vector | real | 0.86 | 0.77 | 0.64 |
+
+(Correlation with the real contour: real_ctr 0.93, pred_ctr 0.89, own_ctr 0.91, real_none 0.88, pred_none 0.80. Absolute F0 sd on yue-low-2: 3.23 / 3.52 / 2.62 / 2.95 / 3.22 st, against 5.0 in the real clips.)
+
+**Reading.**
+1. The `mu` source costs little: real -> predicted `mu` lowers the ratio by 0.08 overall and 0.08-0.11 on the flat voices. Retraining S2 on predicted `mu` could recover about that much, not the factor 2 seen end to end. The hypothesis is only weakly supported.
+2. The contour adds very little on top of `mu` in either case: +0.04 (real `mu`) and +0.05 (predicted `mu`) in ratio, about +0.3 st of F0 sd on `yue-low-2`. So the adapter's effect does not depend on the `mu` source; its slope is what is small (consistent with the earlier gain probes, where the range grew roughly linearly with the contour's gain).
+3. `mu` alone already carries 80-89% of the range, so the decoder's own range limit is set elsewhere: even with the actor's real-token `mu` and no contour, `yue-low-2` comes out at ratio 0.65 (3.2 of 5.0 st). Handing ProsodyCFM the narrator's speaker vector instead of the flat voice's gives +0.01 (all) / +0.05 (`yue-low-2`), so ProsodyCFM's use of the speaker vector is not what flattens these voices on this text; the decoder's speaker conditioning is.
+4. Why S2 cannot learn more by data design: its x-vector partners are other clips of the SAME speaker (a cross-speaker swap would put another voice's timbre against the real mel), so the range it is taught to restore is only that speaker's own variation (`--swap-flat-margin 1.5` st). A flat voice needs +2.5-3 st.
+
+Caveats: narrator text and durations are expressive, so the predicted `mu` here is easier than on news text (the end-to-end flat voices had 1.8 st before any contour, 2.6-3.2 here); one narrator; DIO F0.
+
+### 9.2 Pitch edited in the vocoder (2026-11-29; `scripts/render_vocoder_f0.py`, tests `tests/test_render_vocoder_f0.py`; renders `tmp/e2e/vf0`)
+
+**Idea.** HiFT predicts its own F0 from the mel and builds its harmonic source from it (`f0_predictor` -> `f0_upsamp` -> `m_source` -> `decode`). Editing that F0 changes the heard pitch after the flow decoder, whose speaker conditioning compresses flat voices (9.1). No training.
+
+**Setup.** The production teacher mel (cfm10, from the section 9 plans: D-labels `mu`, same x-vector and noise) of `yue-low-2` and `yue-high-2`, 12 sentences each, vocoded five ways with the same source-noise seed: `base` (HiFT as is), `vg1.5` / `vg2` (the predicted F0's excursion around its voiced median multiplied by 1.5 / 2), `vc6` (excursion replaced by the contour head's sample, target 6 st) and `vc6m0.5` (halfway). Output F0 measured with DIO on the final wav.
+
+| voice | condition | F0 sd (st) | vs base | voiced fraction | register vs base (st) |
+|---|---|---|---|---|---|
+| yue-low-2 | base | 1.78 | 1.00 | 0.66 | 0 |
+| | vg1.5 | 2.29 | 1.30 | 0.65 | -0.10 |
+| | vg2 | 2.56 | 1.46 | 0.60 | -0.33 |
+| | vc6m0.5 | 2.30 | 1.32 | 0.63 | -0.03 |
+| | vc6 | 2.44 | 1.40 | 0.44 | -0.28 |
+| yue-high-2 | base | 2.43 | 1.00 | 0.78 | 0 |
+| | vg1.5 | 2.60 | 1.08 | 0.71 | -0.20 |
+| | vg2 | 2.65 | 1.08 | 0.62 | -0.13 |
+| | vc6m0.5 | 2.54 | 1.06 | 0.68 | 0.01 |
+| | vc6 | 2.82 | 1.16 | 0.57 | 0.04 |
+
+**Reading (measurements only; the ear decides).** The vocoder passes only part of the edit: the F0 fed in is widened by 1.47-1.70x at `vg2`, the output by 1.46x on `yue-low-2` and only 1.08x on `yue-high-2`. The output also follows the fed track less closely as the edit grows (correlation 0.92 -> 0.90 at `vg2`, 0.63-0.65 when the track is replaced by the contour), and the voiced fraction measured by DIO falls (0.78 -> 0.57-0.62 on `yue-high-2`, 0.66 -> 0.44 for `vc6` on `yue-low-2`), which can mean breathy or buzzy frames the tracker cannot follow. A plausible cause is that the mel's low bins still show the harmonics of the original pitch, so the network resolves a conflict between source and filter; not tested. Blind page for the ear: `tmp/listen_vf0` (:8844, key `blind_key.json`): production / `vg2` / `vc6m0.5`, 8 items.
+
+**Ear verdict (user, 2026-11-29, `tmp/listen_vf0`): in every row one render sounded fine and the other two had "overlapped sound" (two voices on top of each other). The vocoder-F0 route is closed.** Objective check on the 24 clips (frames where the edited F0 differs from the predicted F0 by more than 1.5 st; harmonic comb peak-to-valley measured in the audio, harmonics 1-6): `vg2` 14.0 dB at the ORIGINAL pitch and 2.8 dB at the edited pitch, `vc6m0.5` 17.5 dB and 2.3 dB. The audio keeps the original harmonic series (the mel carries it) and the edit adds a weak second series on top, which is the overlap. A vocoder that takes F0 as an input it must obey would need retraining on pitch-shifted data; not planned.
+
+### 9.3 x-vector steering along the narrator's delivery direction (2026-11-29; `scripts/steer_direction.py`, `scripts/genkai/steer_direction.sh`, `render_contour_e2e.py plan --steer --alpha`; renders `tmp/e2e/steer`)
+
+**Idea.** The x-vector feeds the text encoder, the duration sampler, ProsodyCFM and the decoder, so shifting it along a "delivery" direction moves all of them together (the contour and vocoder routes could not). No training.
+
+**Direction.** Genkai job 7723910 (CPU, 2 min): 30,504 narrator clips (`cache_zjgc0/1` train rows), unit CAMPPlus vectors, `d_diff` = mean x-vector of the 20% clips with the highest F0 sd (>= 5.09 st) minus that of the lowest 20% (<= 3.92 st). |d_diff| = 0.179, cos(mean_top, mean_bot) = 0.974, held-out Pearson r between spk.d and F0 sd = 0.268 (a weak but real direction: delivery is only a small part of the x-vector). `steer_dir.npz` is on Genkai `$ZR/steer/` and in `tmp/e2e/steer/`.
+
+**Renders.** Production decoder (cfm10) on the section 9 plans (D-labels, 12 sentences) with `spk = normalize(spk + alpha * d_diff)` for alpha 2, 4, 8 (the plan, i.e. the acoustic model's `mu`, durations and ProsodyCFM, AND the decoder all get the steered vector). `cos_ref` = CAMPPlus similarity of the output audio to the voice's reference clip (alpha 0 is 0.64 / 0.70, the noise floor), `reg` = median F0 against alpha 0 (st), `dur` = length against alpha 0.
+
+| voice | alpha | F0 sd (st) | reg | dur | voiced | cos(x-vec, orig) | cos_ref |
+|---|---|---|---|---|---|---|---|
+| yue-low-2 | 0 | 1.80 | 0 | 1.00 | 0.67 | 1.00 | 0.64 |
+| | 2 | 2.43 | +1.65 | 0.95 | 0.65 | 0.94 | 0.56 |
+| | 4 | 4.12 | +4.06 | 0.90 | 0.61 | 0.81 | 0.43 |
+| | 8 | 5.10 | +2.05 | 0.84 | 0.53 | 0.56 | 0.34 |
+| yue-high-2 | 0 | 2.43 | 0 | 1.00 | 0.78 | 1.00 | 0.70 |
+| | 2 | 3.12 | +0.28 | 0.97 | 0.75 | 0.94 | 0.68 |
+| | 4 | 3.39 | +0.29 | 0.95 | 0.72 | 0.81 | 0.66 |
+| | 8 | 4.46 | -1.34 | 0.94 | 0.60 | 0.57 | 0.55 |
+
+**Reading (numbers only).** Steering moves the range a lot (the actor's own is about 4.9 st): `yue-low-2` 1.80 -> 4.1-5.1 st at alpha 4-8, `yue-high-2` 2.43 -> 3.1-4.5. The price is identity and pace: speaker similarity to the reference falls (low-2 0.64 -> 0.43 at alpha 4; high-2 0.70 -> 0.66 at alpha 4 but 0.55 at 8), the low voice's register rises by 1.6-4.1 st (a higher voice is not a more dramatic one), speech gets 5-16% faster, and the voiced fraction falls. Blind page for the ear: `tmp/listen_steer` (:8845, key `blind_key.json`): 8 items x alpha 0 / 2 / 4 / 8 with the reference voices on the page; questions: natural, widest, same person as the reference (tick all), odd (tick all).
+
+**Ear verdict (user, 2026-11-29, `tmp/listen_steer`, 8 items x 4 renders, decoded with `blind_key.json`).** Most natural: alpha 0 in 8 of 8. Widest: alpha 8 in 7 of 8 (alpha 2 once, alpha 4 never). Odd (tick all): alpha 8 in 7 of 8, alpha 4 in 2 (both `yue-low-2`), alpha 2 and alpha 0 never. Same person as the reference (tick all): alpha 0 in 7 of 8, alpha 2 in 6, alpha 4 in 4, alpha 8 in 1. So range and oddness / identity loss move together: alpha 2 is clean (never odd, mostly the same person) but was heard as widest only once, alpha 8 is clearly wider but odd and a different person. No strength is both clearly wider and natural: **x-vector steering as an inference-time shift is not a win**, and the numbers say why (the same shift that widens the range lowers speaker similarity, speeds speech up and raises the low voice's register).
+
+**State of the dramatic-voice problem after sections 9.1-9.3.** Four inference-time routes were tried on the flat voices and all trade naturalness for range: the contour through the decoder (weak slope, gain 2.5 odd), the `mu` source (worth at most 0.1 of the ratio), pitch edits in the vocoder (overlapped voices), x-vector steering (identity loss). What they share is that the decoder reads "this speaker has a small range" from the x-vector and no training example has a flat speaker's timbre with a wide contour.
+
+### 9.4 Deployed for testing in the playground (2026-11-29)
+
+On the user's request ("deploy what we have re-trained so I can test it with the playground"), without any claim that it is better: the API has a third decoder option `decoder: "contour"` (EXPERIMENTAL, opt-in; the default stays `cfm`) with `contour_gain` (0-3) and `contour_expressiveness` (target F0 sd in semitones); the playground has a Decoder selector (default / 10-step / fast / contour), Contour gain, Contour pitch spread and Min e length boxes.
+- Code: `jyutvoice/utils/contour_infer.py` (`ContourHead` = the torch ProsodyCFM contour head, `ContourStudentDecoder` = the S3 student behind the CFM decoder's call signature, `load_contour_student` on a COPY of the CFM decoder), `synthesise_wave(contour=...)`, `AcousticResult.enc_out`, `api/{config,models,service}.py`, `jyutvoice/models/__init__.py` (lazy imports, so the API image needs no `lightning`), `playground/{server.py,index.html}`; tests `tests/test_contour_infer.py` and additions to `tests/test_api.py`, `tests/test_playground.py`, `tests/test_gpu_precision.py` (whole suite 1255 passed, 16 skipped). UNCOMMITTED.
+- Weights (git-ignored, mounted via `pretrained_models/`): `contour_head.pt` (= `$ZR/runs/ctr_head/prosody_cfm_best.pt`, the signed-off head on set C `full`; the text encoder is shared with the served D-labels model) and `contour_student/{student_estimator.pt, contour_proj.pt}` (= S3 arm B, `$ZR/s3/runs/s3_b`, 2 steps, the model of the section 9 ear test).
+- Images: built from the working tree, tested in throwaway containers on the live config (D-labels, LENGTH_SCALE 1.15): a default request is byte-identical to the live container's on CPU and on GPU (same seed, same thread count); `decoder: contour` renders in about 1.9 s per 6 s sentence on the CPU and 0.2 s on the GPU (cfm: 7-8 s and 0.6 s; fast 1.9 s and 0.2 s); refusals (events, contour fields without `decoder: contour`) are 400. Live: `jyutvoice-api` (CPU, :8000, also what the playground calls), `jyutvoice-api-gpu` (:8002), `jyutvoice-playground` (:8898) recreated; `/health` shows `contour_decoder: true`.
+- Rollback: `docker tag jyutvoice-api:cpu-before-contour jyutvoice-api:cpu && docker tag jyutvoice-api:gpu-before-contour jyutvoice-api:gpu`, then `docker compose -f docker/docker-compose.yml up -d --no-build` and the same with `docker-compose.gpu.yml` (the playground of the previous version is not tagged; `git stash` / checkout of `playground/` and rebuild).
+- Open: the opt-in `decoder: fast` still has the octave defect on `yue-low-2` (section 9); the playground now says so next to the selector, but the user has not decided whether to disable it.
+
+**2026-11-29: `decoder: fast` disabled on the live API** (maintainer; octave defect heard on the `yue-low-2` voice): `pretrained_models/flow_student.pt` moved to `pretrained_models/disabled/` and both containers restarted; the code is unchanged and a `fast` request is now a 400. Move the file back and restart to re-enable.
