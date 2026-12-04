@@ -215,6 +215,8 @@ class OnnxAcousticModel:
         prosody_strength: float = 0.75,
         use_prosody: bool = True,
         min_e_nucleus: int = 0,
+        max_pause_frames: int = 0,
+        max_edge_frames: int = 0,
         english_length_scale: float = 1.0,
         seed: Optional[int] = None,
         randn: Optional[Callable[[tuple], np.ndarray]] = None,
@@ -270,6 +272,15 @@ class OnnxAcousticModel:
                 w = np.array(w, copy=True)
                 w[..., idx] = np.maximum(w[..., idx], np.float32(min_e_nucleus))
         counts, _ = frame_counts(w, length_scale, english_token_scale(x[0], lang[0], english_length_scale))
+        if max_pause_frames > 0:
+            pm = pause_token_mask(x[0], self._punct_ids, self.add_blank)
+            counts = np.where(pm, np.minimum(counts, max_pause_frames), counts)
+        if max_edge_frames > 0:
+            nz = np.flatnonzero(x[0] != 0)
+            if len(nz):
+                counts = counts.copy()
+                counts[: nz[0]] = np.minimum(counts[: nz[0]], max_edge_frames)
+                counts[nz[-1] + 1 :] = np.minimum(counts[nz[-1] + 1 :], max_edge_frames)
         if counts.sum() == 0:
             raise ValueError("the sentence has no frames: empty text?")
 

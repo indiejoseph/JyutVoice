@@ -98,6 +98,8 @@ class APIConfig:
     prosody_temperature: float = float(os.getenv("PROSODY_TEMPERATURE", "0.5"))
     prosody_strength: float = float(os.getenv("PROSODY_STRENGTH", "0.75"))
     min_e_nucleus: int = int(os.getenv("MIN_E_NUCLEUS", "0"))  # 0 = off; 3 or 4: floor (frames) for the nucleus of e before ng / k, see jyutvoice.utils.onnx_synth.e_nucleus_indices
+    max_pause_frames: int = int(os.getenv("MAX_PAUSE_FRAMES", "0"))  # 0 = off; cap (frames) on punctuation pause tokens
+    max_edge_frames: int = int(os.getenv("MAX_EDGE_FRAMES", "0"))  # 0 = off; cap (frames) on leading/trailing pad tokens
     warmup: bool = _env_bool("WARMUP", True)
 
     # Service

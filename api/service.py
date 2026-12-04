@@ -90,6 +90,8 @@ class SpeechPlan:
     use_prosody: bool = True
     prosody_strength: float = 0.75
     min_e_nucleus: int = 0  # 0 = off: floor (frames) for the nucleus of `e` before ng / k (onnx_synth.e_nucleus_indices)
+    max_pause_frames: int = 0  # 0 = off: cap (frames) on punctuation pause tokens
+    max_edge_frames: int = 0  # 0 = off: cap (frames) on leading/trailing pad tokens
     trim_edges: bool = True  # silence the decoder's noise floor in the pad frames at both ends of every chunk (jyutvoice.utils.edge_trim)
     level_dbfs: Optional[float] = None  # speech RMS to level the output to; None leaves the vocoder's own level (limited at CEILING)
     gain: Optional[float] = None  # set by the first chunk, used by all of them
@@ -359,6 +361,7 @@ class TTSService:
         return {
             "decoder": cfg.decoder, "flow_steps": cfg.fast_flow_steps if cfg.decoder in ("fast", "contour") else cfg.flow_steps, "contour_gain": 1.0, "contour_expressiveness": None, "length_scale": cfg.length_scale, "dp_temperature": cfg.dp_temperature,
             "dp_pause_temperature": cfg.dp_pause_temperature, "prosody_temperature": cfg.prosody_temperature, "prosody_strength": cfg.prosody_strength, "min_e_nucleus": cfg.min_e_nucleus,
+            "max_pause_frames": cfg.max_pause_frames, "max_edge_frames": cfg.max_edge_frames,
             "use_prosody": self.acoustic.has_prosody, "seed": 0, "trim_edges": cfg.trim_edges,
             "level_dbfs": cfg.output_level_dbfs if cfg.normalize_loudness else None,
         }  # fmt: skip
@@ -510,7 +513,8 @@ class TTSService:
                 self.acoustic, {"fast": self.fast_decoder, "contour": self.contour_decoder}.get(plan.decoder, self.decoder), self.hift, plan.spk_embed, plan.c, chunk.tokens, device=self.device, seed=plan.seed + index,
                 n_timesteps=plan.flow_steps,
                 length_scale=plan.length_scale if chunk.length_scale is None else chunk.length_scale, dp_temperature=plan.dp_temperature, dp_pause_temperature=plan.dp_pause_temperature,
-                prosody_temperature=plan.prosody_temperature, prosody_strength=plan.prosody_strength, use_prosody=plan.use_prosody, min_e_nucleus=plan.min_e_nucleus, decoder_dtype=_DTYPES[self.cfg.precision],
+                prosody_temperature=plan.prosody_temperature, prosody_strength=plan.prosody_strength, use_prosody=plan.use_prosody, min_e_nucleus=plan.min_e_nucleus,
+                max_pause_frames=plan.max_pause_frames, max_edge_frames=plan.max_edge_frames, decoder_dtype=_DTYPES[self.cfg.precision],
                 vocoder_dtype=_DTYPES[self.cfg.vocoder_precision], trim_edges=plan.trim_edges, events=events,
                 contour={"head": self.contour_head, "gain": plan.contour_gain, "expressiveness": plan.contour_expressiveness} if plan.decoder == "contour" else None,
             )  # fmt: skip

@@ -35,6 +35,9 @@ services:
       TORCH_NUM_THREADS: "${TORCH_NUM_THREADS:-0}"
       ONNX_NUM_THREADS: "${ONNX_NUM_THREADS:-2}"
       FLOW_STEPS: "${FLOW_STEPS:-10}"
+      DP_PAUSE_TEMPERATURE: "${DP_PAUSE_TEMPERATURE:-0.3}"
+      MAX_PAUSE_FRAMES: "${MAX_PAUSE_FRAMES:-0}"
+      MAX_EDGE_FRAMES: "${MAX_EDGE_FRAMES:-0}"
       # The distilled fast decoder (request field `decoder: fast`): used when flow_student.pt is in pretrained_models; DECODER=fast makes it the default
       DECODER: "${DECODER:-cfm}"
       FAST_FLOW_STEPS: "${FAST_FLOW_STEPS:-2}"
