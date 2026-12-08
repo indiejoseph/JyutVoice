@@ -6,7 +6,10 @@ depends on context. This module corrects the cases below. Each fires only when t
 
  1. TOKENS: word-level readings (HKCanCor, spoken Cantonese with manual Jyutping: >= 80% of >= 10 instances). Not included on purpose: 來 (always loi4;
     the colloquial "come" is written 嚟), context-dependent characters handled by the rules below, lazy-sound annotations, sentence-final particles.
- 2. 無: the negator 冇 (mou5) unless it sits in a literary compound/idiom or a word of 3+ characters (names such as 無綫電視).
+ 2. 無: ToJyutping's mou4 stays, except where the character after it (across segmentation cuts) is one of COLLOQUIAL_WU_NEXT (無咁 無得 無咗 無嘢 無話 無錢 ...,
+    the negator 冇 written 無) or the word 無品 (= 冇品, COLLOQUIAL_WU_WORDS; 無印良品 stays mou4): mou5. A literary compound (LITERARY_WU) or a literary prefix (毫無 並無 ...) stays mou4 either way. Until 2026-12-08 every lone 無 that was
+    not a listed literary compound was read mou5; the maintainer's blind ear check of 14 held-out tokens where that rule fired heard mou4 on 12 (無性 無邊 無功 無人機 無理
+    無症狀 無以為繼 無線 無意 ...; pydips cuts these apart) and mou5 on 2 (無先例, 本無話可說), and run22 hears mou5 on 11% of the 327 tokens it changed in 20k clips.
  3. 咁 before a punctuation mark or at the end of the text: gam2 (it is the manner/sentence-final 噉; written 咁 by most people). Also 咁 at the start of a
     clause before a pronoun or discourse word (咁我哋仲可以返屋企嗎, 咁點好呢, 咁就, 咁係): gam2, the connective "then, in that case" (written 噉 in the
     zoengjyutgaai text, where it is heard gam2 89% of the time). Before an adjective or 多/大/耐 it stays gam3 (the degree word: 咁大, 咁多), and so does
@@ -56,6 +59,8 @@ depends on context. This module corrects the cases below. Each fires only when t
     鋪咗 ...) or ending one of POU1_BEFORE (床鋪 被鋪 臥鋪 打地鋪 平鋪 一鋪), across segmentation cuts (maintainer: 三樓F鋪 is pou3, 2026-12-03). In speech-dataset-final
     run22 hears the shop words pou3 (店鋪 77%, 商鋪 82%, 鋪頭 63-71%, 鋪位 73%), the spread / bedding words pou1 (鋪路 75%, 鋪設 85%, 鋪排 92%, 床鋪 97%, 被鋪 85%,
     一鋪 79%) and 當舖 / 金舖 / 雜貨舖 pou2 (83-100%); pou3 is against ToJyutping's pou1, so the recogniser is not just repeating it.
+19. 房 "room": the lone word 房 is fong2 (TOKENS), except right after 品 住 樓 (FONG4_BEFORE: 商品房 住房 樓房, which pydips cuts into 商品 | 房 ...): those are the
+    compound words and stay fong4 (maintainer's ear, 2026-12-08: 商品房 is fong4; run22 hears fong2 on 72% of the 43 lone 房 it changed, but 0 of 2 after 品 and 0 of 2 after 樓).
 """
 import re
 
@@ -95,10 +100,12 @@ LITERARY_WU = {
     "無論", "無限", "無窮", "無奈", "無比", "無所", "無數", "無敵", "無辜", "無疑", "無可", "無情", "無形", "無聊", "無恥", "無知",
     "無端", "無謂", "無效", "無關", "無非", "無法", "無緣", "無需", "無故", "無私", "無暇", "無視", "無盡", "無名", "無畏", "無妨",
     "無礙", "無異", "無從", "無補", "無罪", "無價", "無憂", "無完", "無動", "無地", "無微", "無影", "無中", "無能", "無濟",
-    "無綫", "無縫", "無蹤", "無品", "無家", "無反", "無憚", "無啦",
+    "無綫", "無縫", "無蹤", "無家", "無反", "無憚", "無啦",
 }
 LITERARY_PREFIX = set("毫並絕了全別更體")
-COLLOQUIAL_WU_NEXT = set("咁得咗嘢乜話錢事辦問嚟到晒有")
+COLLOQUIAL_WU_NEXT = set("咁得咗嘢乜話錢事辦問嚟到晒有")  # 無 before one of these is the negator 冇 (mou5); before anything else it keeps mou4 (rule 2)
+COLLOQUIAL_WU_WORDS = {"無品"}  # 無品 = 冇品 "no class / bad manners": mou5 (maintainer, 2026-12-08). 無印良品 (the brand) stays mou4: 印 is not in COLLOQUIAL_WU_NEXT
+FONG4_BEFORE = set("品住樓")  # a lone 房 right after one of these is the compound (商品房 住房 樓房): fong4, not the colloquial fong2 (rule 19)
 HOLIDAY_PREV = set("放請病年暑寒休事婚產例補度長短大日")
 CONNECTIVE_NEXT = set("我你佢呢嗰點就仲係")  # a clause-initial 咁 before one of these is the connective "then" (gam2); not 唔 (咁唔捨得: degree)
 GREAT_PREV = set("好幾撚真咁超")
@@ -283,7 +290,7 @@ def apply(words, per_word):
     if any(len(o) != len(w) for o, w in zip(out, words)):  # unexpected shape: leave ToJyutping's readings alone
         return per_word
     for k, w in enumerate(words):
-        if w in TOKENS and len(TOKENS[w]) == len(w):
+        if w in TOKENS and len(TOKENS[w]) == len(w) and not (w == "房" and k and words[k - 1][-1:] in FONG4_BEFORE):
             out[k] = list(TOKENS[w])
         # bank president with a prefix (副行長, 分行行長, 總行行長 ...): ToJyutping reads the
         # suffix 行長 haang4 coeng4 in every probe; fix it to hong4 zoeng2, leave earlier
@@ -309,9 +316,8 @@ def apply(words, per_word):
         if ch == "無" and cur == "mou4":
             if "".join(chars[i:i + 2]) in LITERARY_WU or p in LITERARY_PREFIX:
                 continue
-            w = tok[i]
-            if len(w) >= 3 and not (w[0] == "無" and w[1] in COLLOQUIAL_WU_NEXT):
-                continue
+            if "".join(chars[i:i + 2]) not in COLLOQUIAL_WU_WORDS and (chars[i + 1] if i + 1 < len(chars) else "") not in COLLOQUIAL_WU_NEXT:
+                continue  # looks across segmentation cuts: pydips cuts 無 | 人機, 無 | 症狀 ...
             flat[i] = "mou5"
         elif ch == "咁" and cur == "gam3" and (n == "#" or (p == "#" and n in CONNECTIVE_NEXT)):
             flat[i] = "gam2"

@@ -760,3 +760,47 @@ def test_pou_readings_through_the_real_segmenter(sentence, expected):
 
     tokens = text_readings(prepare_text(sentence, "yue", "pydips", False, jyutping=True))
     assert [t["jyutping"] for t in tokens if t["text"] == "鋪"] == expected
+
+
+# 無 (rule 2, changed 2026-12-08): ToJyutping's mou4 stays unless the next character is one of COLLOQUIAL_WU_NEXT. The old rule read every lone 無 that was not a
+# listed literary compound as mou5; the maintainer's blind ear check heard mou4 on 12 of 14 held-out tokens it had changed (pydips cuts 無 | 人機, 無 | 症狀 ...).
+def wu(words):
+    return flat_readings(words)[list("".join(words)).index("無")]
+
+
+@pytest.mark.parametrize("words", [
+    ["無人機"], ["無", "人機"], ["徒勞", "無", "功"], ["有", "兩種", "無", "性", "繁殖"], ["望出", "外面", "無", "邊", "嘅", "深夜"],
+    ["具有", "無", "與", "倫比"], ["新增", "本土", "無", "症狀", "嘅", "個案"], ["就", "無", "以為繼"], ["改為", "無", "線", "上網亭"],
+    ["其實", "係", "無", "意", "推行"], ["你", "喺度", "無", "理取鬧"], ["對華", "無", "理", "壓制"], ["無論"], ["毫無", "辦法"], ["並", "無", "錢"], ["一無所有"],
+    ["無印良品"], ["無印", "良品"], ["無", "印良品"], ["去", "無印良品", "買嘢"],   # the brand, unlike 無品
+])
+def test_wu_keeps_mou4_unless_a_colloquial_character_follows(words):
+    assert wu(words) == "mou4"
+
+
+@pytest.mark.parametrize("words", [
+    ["我", "無", "錢"], ["無錢"], ["無", "咗"], ["佢", "無", "嘢", "做"], ["本", "無", "話可說"], ["無", "咁", "多"], ["我", "無", "得", "揀"], ["有", "無", "問題"],
+    ["無品"], ["無", "品"], ["佢", "好", "無品"],   # 無品 = 冇品 (maintainer, 2026-12-08)
+])
+def test_wu_before_a_colloquial_character_is_mou5(words):
+    assert wu(words) == "mou5"
+
+
+# 房 (rule 19): the lone word 房 is fong2 (TOKENS) except right after 品 住 樓, where pydips has cut a compound word apart (商品 | 房).
+def fong(words):
+    return flat_readings(words)[list("".join(words)).index("房")]
+
+
+@pytest.mark.parametrize("words", [["房"], ["一間", "房"], ["訂", "房"], ["佢", "間", "房", "好", "大"], ["上", "房"], ["酒店", "房"]])
+def test_a_lone_room_is_fong2(words):
+    assert fong(words) == "fong2"
+
+
+@pytest.mark.parametrize("words", [["商品", "房"], ["住", "房"], ["樓", "房"], ["呢啲", "商品", "房", "好", "貴"]])
+def test_a_lone_room_cut_off_a_compound_stays_fong4(words):
+    assert fong(words) == "fong4"
+
+
+@pytest.mark.parametrize("words", [["商品房"], ["住房"], ["樓房"], ["房間"], ["書房"], ["病房"]])
+def test_rooms_that_are_one_word_keep_ToJyutpings_readings(words):
+    assert corrected(words) == tojyutping(words)
