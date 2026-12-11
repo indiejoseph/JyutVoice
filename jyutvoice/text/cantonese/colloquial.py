@@ -61,6 +61,9 @@ depends on context. This module corrects the cases below. Each fires only when t
     一鋪 79%) and 當舖 / 金舖 / 雜貨舖 pou2 (83-100%); pou3 is against ToJyutping's pou1, so the recogniser is not just repeating it.
 19. 房 "room": the lone word 房 is fong2 (TOKENS), except right after 品 住 樓 (FONG4_BEFORE: 商品房 住房 樓房, which pydips cuts into 商品 | 房 ...): those are the
     compound words and stay fong4 (maintainer's ear, 2026-12-08: 商品房 is fong4; run22 hears fong2 on 72% of the 43 lone 房 it changed, but 0 of 2 after 品 and 0 of 2 after 樓).
+20. 差 "errand, official" (caai1): ToJyutping has no entry for 差役 衙差 苦差 美差 欽差 解差 差使 and reads 差 caa1 (the "differ" reading). Matched on the characters
+    (CAAI1_WORDS), so a word the segmenter cut apart still counts; fires only on caa1. 差人 郵差 信差 差事 差遣 出差 官差 當差 差佬 are already caai1. Not included on purpose:
+    公差 (also "tolerance", gung1 caa1) and 參差 (ci1).
 """
 import re
 
@@ -274,6 +277,9 @@ def _literary_faan(chars, i):
     return False
 
 
+CAAI1_WORDS = ("差役", "衙差", "苦差", "美差", "欽差", "解差", "差使")
+
+
 def _covers(chars, i, words, ch):
     """Is chars[i] (the character `ch`) inside an occurrence of one of `words`, across segmentation cuts?"""
     for w in words:
@@ -350,6 +356,8 @@ def apply(words, per_word):
             flat[i] = "maa3"
         elif ch == "鋪" and cur == "pou1" and not _covers(chars, i, POU1_AFTER + POU1_BEFORE, "鋪"):  # rule 18: the shop
             flat[i] = "pou2" if _covers(chars, i, POU2_SHOPS, "鋪") else "pou3"
+        elif ch == "差" and cur == "caa1" and _covers(chars, i, CAAI1_WORDS, "差"):  # rule 20: errand / official
+            flat[i] = "caai1"
         elif ch == "六" and cur == "luk1":  # ToJyutping's words 二六 / 四六 (so 二零二六年); 六 is luk6 in every dictionary and in speech
             flat[i] = "luk6"
         else:

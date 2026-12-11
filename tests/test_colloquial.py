@@ -804,3 +804,31 @@ def test_a_lone_room_cut_off_a_compound_stays_fong4(words):
 @pytest.mark.parametrize("words", [["商品房"], ["住房"], ["樓房"], ["房間"], ["書房"], ["病房"]])
 def test_rooms_that_are_one_word_keep_ToJyutpings_readings(words):
     assert corrected(words) == tojyutping(words)
+
+
+# 差 "errand, official": caai1 (rule 20); ToJyutping reads the words it has no entry for with caa1
+def every_caa(words):
+    return [j for w, out in zip(words, corrected(words)) for c, j in zip(w, out) if c == "差"]
+
+
+@pytest.mark.parametrize("words", [["差役"], ["衙差"], ["苦差"], ["美差"], ["欽差"], ["解差"], ["差使"], ["衙", "差"], ["差", "使"], ["苦", "差"], ["呢份", "美差"]])
+def test_errand_official_is_caai1(words):
+    assert every_caa(words) == ["caai1"]
+
+
+@pytest.mark.parametrize("word", ["差人", "郵差", "信差", "差事", "差遣", "出差", "官差", "當差", "差佬"])
+def test_already_caai1_words_stay(word):
+    assert every_caa([word]) == ["caai1"]
+
+
+@pytest.mark.parametrize("word,reading", [
+    ("差別", "caa1"), ("差不多", "caa1"), ("差點", "caa1"), ("差距", "caa1"), ("差異", "caa1"), ("時差", "caa1"), ("誤差", "caa1"), ("公差", "caa1"),
+    ("參差", "ci1"), ("參差不齊", "ci1"),
+])
+def test_other_readings_of_cha_are_untouched(word, reading):
+    assert every_caa([word]) == [reading]
+
+
+def test_cha_rule_only_fires_on_caa1():
+    assert colloquial.apply(["苦差"], [["fu2", "caai1"]]) == [["fu2", "caai1"]]
+    assert colloquial.apply(["苦差"], [["fu2", "ci1"]]) == [["fu2", "ci1"]]
