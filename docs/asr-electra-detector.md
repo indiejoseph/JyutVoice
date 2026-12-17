@@ -1,0 +1,585 @@
+# ELECTRA-style sound-alike error detector: full record (written 2026-12-08, updated through 2026-12-12)
+
+A per-character "was this mis-recognised?" classifier for Cantonese ASR transcripts, built on a few of the 28 layers of
+[`hon9kon9ize/ModernCantoneseBert-Large-Char`](https://huggingface.co/hon9kon9ize/ModernCantoneseBert-Large-Char). It marks positions; it does not propose corrections.
+
+## 1. Status
+
+Names: **BiQwen2** (experiment notes) = **BiQwen3 v2 final** (`dataset-correction.md`, code comments): `hon9kon9ize/Qwen3-4B-CV-KD` made bidirectional with LoRA ([biqwen3-typo-detector.md](biqwen3-typo-detector.md)). **v54** = 1,000 fresh clips marked by two blind Claude raters: 342 errors listed by either rater (EITHER), 219 by both (BOTH) (`tmp/ws_group_detect/v54_n1000/`, [`prereg_v54.md`](../tmp/ws_group_detect/v54_n1000/prereg_v54.md), [`result.md`](../tmp/ws_group_detect/v54_n1000/result.md)).
+
+State by date:
+- **2026-12-08/09, original model:** `12layer/` (12 layers, 161M parameters) fine-tuned on v39 corrections; `6layer/` (87M) is the smaller option. On v54 it is below BiQwen2 (0.743 vs 0.839 at 3% flagged, section 6 and 10). Why it is below is not known (section 8).
+- **2026-12-13, default changed again (maintainer's decision):** `28layer/` (= D28C, 28 layers, 356M, distilled from BiQwen2, sections 12.7-12.8) is now the default of `score.py` (threshold 0.26 = the same share of characters flagged on real ASR text as `12layer_v2` at 0.27, about 0.8%). Confirmed on the fresh v55 set: 0.841 vs BiQwen2 0.859 at 3% flagged, +0.061 [+0.032, +0.080] over `12layer_v2`; about 2.2x its cost (3090: 572 vs 1,256 clips/s). `--model 12layer_v2` stays available as the cheaper option.
+- **2026-12-11, default changed:** `12layer_v2/` (= E12R, distilled from BiQwen2, section 12.1) is now the default of `score.py` (threshold 0.27). It is better on v54 (0.787 at 3%) but **much worse on the v39 labels** (AP 0.33 vs 0.62, section 12.1), so the two models are not interchangeable.
+- **2026-12-09, work stopped** (section 11): the cut base was found damaged and one pass of MLM repairs part of it (section 10).
+- **2026-12-12, distillation, a Qwen3.5 student and a multitask decision model** (section 12). Cheapest useful detector: **E12R alone** (0.787, CPU-capable). The best accuracy is a 50/50 blend of E12R with the Qwen3.5-0.8B student (0.807 with the multitask student Q35B, 0.816 with the first student Q35A, against BiQwen2 0.839) but the Qwen student runs at about BiQwen2's speed, so the blend is **not cheaper than BiQwen2 alone**.
+
+## 2. Where things are
+
+`tmp/asr_electra/` on `.50` (git-ignored; `SHA256SUMS` covers all files). `score.py` thresholds: `28layer` 0.26 (default since 2026-12-13; files copied from `tmp/electra_12l_distill/out_v6_28l_last`), `12layer_v2` 0.27, `12layer` 0.19, `6layer` 0.205 (about 0.5% false alarms on clean v39 text):
+
+| path | what | sha256 of `detector.pt` |
+|---|---|---|
+| `12layer_v2/` | **default of `score.py` since 2026-12-11**; = E12R, byte-identical to `tmp/electra_12l_distill/out_v2/detector.pt` | `ce3ab317b301ac42c3d29b38b7b531bb8b2db49d643dd90f46bc682198b3230a` |
+| `12layer/` | original fine-tuned model (`--model 12layer`; sections 4-10) | `90d48cbfbff4bc25d5d75fc1be2dac0d8efc9311a61bee2151828c6c45cdee82` |
+| `6layer/` | smaller fine-tuned model | `73805fecd18e00035b14cca9c8b8ef568332ca5990b880bc9951117b7a09eac2` |
+| `12layer_pretrain/` | synthetic pretraining only; start here to fine-tune again | `a54d558a211af3ea843cedcacb7b71fad5b81f6ffc1524c13ee3ae2bfcab16c3` |
+| `score.py`, `tokenizer.json` | self-contained scorer | |
+| `code/` | data and training scripts as of the last run (includes `--mask`) | |
+| `code/analysis/` | analysis scripts, kept as records: they hold paths of the machine and session that ran them | |
+| `logs/` | split sizes, pod logs (`podlogs.tgz`), two gap breakdowns, extra training logs. Fine-tune logs are also beside each model | |
+
+Elsewhere:
+- `tmp/asr_electra_mask2/`: the masked retrain (`run12_mask2/` with its `log.jsonl`, sha256 `a94d5067f88cdd881f273c860b227834bdddd93815123fa27926ecfd8e917632`), `eval_m2.py` / `eval_m2.out`.
+- `tmp/ws_group_detect/v53_fresh_sample/`: the head-to-head with BiQwen, `result.md`, `gap_analysis.md` (with review corrections appended).
+- `tmp/electra_12l_distill/`: the distillation (section 12.1): `prepare_distill_data.py`, `repair_12l.py`, `pretrain_synth_on_repaired.py`, `train_distill.py`, `out_v1/out_v2/out_v3` (E12D / E12R / E12RS, each with `detector.pt` and `log.jsonl`), `data/report.json`, `pod_tool.py`.
+- `tmp/asr_electra_tok/`: `eval_arms.py` and its outputs; `run_char/`, `run_single/` and `run_b_28l/` hold local `detector.pt` copies (section 10).
+- `tmp/qwen35_distill/` (`bi35.py`, `bi35_mt.py`, `prep_char.py`, pod helpers), `tmp/decision_data/`, `tmp/decision_audit{,2,3}/`, `tmp/proposer_test/`, `tmp/ws_group_detect/v54_n1000/` (section 12). Pod copies of the Qwen3.5 checkpoints (`~/work/q35/out_a`, `out_mt`) are on the AISS pod, which does not persist.
+- `.51` (blackbox2) `~/orca/projects/nlp`: **the detector checkpoints there were removed on 2026-12-09 (section 11)**; what remains is the fine-tune data `artifacts/electra_ft/{data,data_mask2}/`, synthetic data `artifacts/electra/` (2.9 GB), and the scripts in `scripts/` and `artifacts/electra_ft/tok/` (**not committed**).
+- The 2026-12-08 ELECTRA work left nothing on the AISS pod; the 2026-12-12 Qwen3.5 work did (see above).
+
+## 3. Run it
+
+Needs torch, transformers 5.x and tokenizers; no download. Checked on `.50` on CPU with `~/projects/jev-test/.venv` (transformers 5.3.0, torch 2.10.0). The GPU path of `score.py` has not been run.
+
+```bash
+cd ~/projects/JyutVoice/tmp/asr_electra
+~/projects/jev-test/.venv/bin/python score.py "偉員會今日開會討論呢件事。"          # default model (12layer_v2) prints  偉@0:0.97;  --model 12layer prints  偉@0:0.81 員@1:0.58
+~/projects/jev-test/.venv/bin/python score.py --threshold 0.5 < transcripts.txt
+```
+
+```python
+from score import Detector
+probs = Detector("12layer_v2").score(texts)   # default; pass "12layer" for the original model   # one list per text, one value per character; None = not judged
+```
+
+CPU time about 39 ms per 80-character clip on 16 threads of `.51` (6 layers: 20 ms).
+
+**Unknown characters (fixed).** A Chinese character outside the vocabulary becomes `[UNK]`. Earlier versions of `score.py` scored it from context alone (of 100 unknown characters tried in short frames, 40 were flagged at 0.19 and none at 0.5); the current `score.py` skips tokens whose id is `[UNK]` (they return `None`). Rare in the data (7 of 889,659 test tokens; 644 of 78M train).
+
+## 4. Training
+
+**Synthetic pretraining** (`prepare_electra.py`, `train_electra.py`): whole words and single characters replaced by others of the same or a near Jyutping, new on every read; binary head on every token
+plus an auxiliary loss predicting the original character (weight 0.2; the input is never `[MASK]`ed). Text: `.51` `artifacts/pt_seg` corpus plus Wikipedia. 1 pass, 20,028 steps, batch 64 x 512, lr 5e-5, seed 42.
+
+**Fine-tune on real corrections** (`finetune_asr.py`): `.51` `~/data/genkai_backup_20261203/v39_r9/final_clean_5-25s_v39.parquet` (1,085,601 clips; `text_orig` -> `text`). Substituted Chinese
+characters are positives (203,337 in train); unchanged characters are negatives at weight 0.3; variant forms, Simplified, insertions, deletions, digits and English are ignored. 25% of batches stay synthetic.
+2 epochs, 11,810 steps, batch 64, lr 2e-5, best by dev average precision. No `[MASK]` / language-model loss. Split by recording `group`, seed 0: train 1,056,710 / dev 8,017 / test 12,008 clips.
+
+| run | base layers kept | notes |
+|---|---|---|
+| 6-layer pretrain | 0,5,11,16,22,27 | ~55 min, 199k tokens/s, 11 GiB |
+| 6-layer fine-tune | same | ~25-30 min |
+| 12-layer pretrain | 0,2,5,7,9,11,14,16,18,22,25,27 | 149k tokens/s, 21.8 GiB |
+| 12-layer fine-tune | same | `12layer/` |
+| 12-layer masked fine-tune | same | section 7. First started on the `.50` 3090 (50k tokens/s), stopped, rerun on the pod |
+
+Pretraining validation (synthetic replacements, threshold 0.5):
+
+| | 6 layers | 12 layers |
+|---|---:|---:|
+| average precision | 0.972 | 0.986 |
+| recall | 0.891 | 0.928 |
+| false-alarm rate | 0.56% | 0.41% |
+| recall, word swaps | 0.626 | 0.709 |
+| recall, single characters | 0.912 | 0.946 |
+| recall, in names | 0.820 | 0.863 |
+
+**Speed** (AISS pod, H800 MIG 3g.40gb, 12 layers): bf16, fused AdamW, loader workers, pinned memory were already in use (101.5k tokens/s). TF32 and removing the per-step GPU sync: 101.7k.
+`torch.compile(dynamic=True)` on the encoder: 148k (+46%). Fixed-shape compile: 150k, not worth it. Batch 128 crashed (apparently out of memory). FlashAttention not installed (pod has no internet).
+
+## 5. Results on the v39 test split
+
+12,008 clips from recordings kept out of fine-tuning, 2,350 corrected characters among about 809k judged. Labels are the corrections already in the dataset.
+
+| errors caught | 6 layers, synthetic only | 12 layers, synthetic only | 6 layers | **12 layers** | 12 layers masked |
+|---|---:|---:|---:|---:|---:|
+| at 0.5% false alarms | 0.29 | 0.38 | 0.75 | **0.80** | 0.79 |
+| at 2% false alarms | 0.51 | 0.59 | 0.90 | **0.94** | 0.94 |
+| average precision | 0.12 | 0.17 | 0.56 | **0.62** | 0.51 |
+| each clip alone, at 0.5% | 0.25 | 0.35 | 0.73 | **0.79** | 0.77 |
+| threshold for 0.5% false alarms | 0.72 | 0.72 | 0.21 | **0.19** | 0.51 |
+
+Fine-tuning kept the synthetic skill (its synthetic validation set, average precision: 6 layers 0.957 -> 0.961, 12 layers 0.975 -> 0.976).
+
+Operating points, 12 layers:
+
+| threshold | errors caught | flags that match a correction | unmatched flags per clip |
+|---:|---:|---:|---:|
+| 0.5 | 64% | 54% | 0.11 |
+| 0.19 | 80% | 32% | 0.34 |
+| 0.02 | 94% | 12% | 1.34 |
+
+The corrections are partial, so some unmatched flags are real errors. Nobody has read a sample of flags for true precision.
+
+## 6. Analyses
+
+### 6.1 Why the synthetic-only model missed real errors (6 layers, `logs/synthetic_only_gap_6layer.txt`)
+
+2,459 substituted characters (labelling of that first pass). Recall at threshold 0.5: 0.28 alone, 0.36 packed; at 0.5% false alarms 0.24 / 0.28.
+- Synthetic errors put into the **same transcripts** were caught at 0.90 (0.93 at a realistic error rate): the gap was the kind of error, not the speech text.
+- The exact replacement in the synthetic table: 0.40; not in it: 0.17. Pairs with 1,000+ expected examples: 0.51; with none: 0.18.
+- Errors per clip 1 / 2 / 5+: 0.47 / 0.31 / 0.07. Single-character fixes 0.44, longer 0.24 (packed). Extra (inserted) characters about 1%.
+- The backbone's own guess among sound-alikes did about as well as the detector (0.28 vs 0.27 at 0.5%); its best sound-alike was the right character at 47% of error positions.
+
+This led to the fine-tune on real corrections.
+
+### 6.2 What the fine-tuned 6-layer model still misses (`logs/gap_breakdown_6layer.txt`)
+
+Recall at 0.5% false alarms, synthetic-only -> fine-tuned: all 0.29 -> 0.75; same sound 0.32 -> 0.82; tone only 0.27 -> 0.71; merger 0.20 -> 0.50; different sound 0.21 -> 0.59; fixes of 2+ characters 0.17 -> 0.68.
+Same wrong character after the same previous character seen 10+ times as a training error: 0.93; never: 0.55. Misses read were mostly names, places, historical terms and idioms (賈似道, 希西家, 戀棧, 孤注一擲).
+Not repeated on 12 layers.
+
+### 6.3 Against TypoBERT `run3`
+
+The 7,483 test clips TypoBERT did not train on (825 errors, each clip alone):
+
+| errors caught | TypoBERT run3 | 6 layers | 12 layers |
+|---|---:|---:|---:|
+| at 0.1% false alarms | 0.13 | 0.48 | 0.52 |
+| at 0.5% false alarms | 0.33 | 0.69 | 0.75 |
+| at 2% false alarms | 0.59 | 0.88 | 0.93 |
+| average precision | 0.10 | 0.46 | 0.50 |
+
+TypoBERT had less and older correction data, and these labels come from the same process as our training data: not a comparison of architectures.
+
+### 6.4 Against BiQwen on a fresh sample (v53)
+
+600 clips from the test split with no text in BiQwen's training data; candidate errors proposed by Qwen4, some confirmed by reading. Recall at 1% / 3% of clean characters flagged:
+
+| set | 12 layers | 6 layers | BiQwen |
+|---|---:|---:|---:|
+| confirmed errors (35) | 0.69 / 0.83 | 0.69 / 0.80 | 0.91 / 1.00 |
+| judge-passed (20) | 0.70 / 0.75 | 0.65 / 0.85 | 0.80 / 0.85 |
+| all reader flags (675, about 24% real) | 0.26 / 0.42 | 0.24 / 0.38 | 0.32 / 0.49 |
+
+12 layers minus BiQwen on the 35 at 3%: -0.17 (95% -0.30 to -0.06).
+
+Review of the 35 (context and heard Jyutping only, no audio):
+- **龍尾果欄 is not an error** (normal traffic report; 219 occurrences in v39). BiQwen's hit on it is a false alarm. Without it: 29 of 34 against 34 of 34.
+- Wrong proposed fixes where the error is real: 硬性 (韌性, not 強勁), 再踢 (再聽, not 再睇), 新委成成 (辛偉誠), 鄭克爽 (鄭克塽), 加士居道進發返… (近駿發花園). 馬尼嘅力度更猛 is a doubtful item.
+- The first gap analysis's conclusion ("detection by understanding, not a missing label type") is **not established**. Its "language model prefers the fix" probe used wrong or doubtful fixes, on a head that never saw `[MASK]` in training.
+- Differences by name / sound type are not detectable at this size.
+- The target favours BiQwen's model family: a Qwen reader found the errors.
+
+### 6.5 Hand-written examples
+
+我哋聽朝去陰茶 (飲茶): 0.16, just under threshold. 我想賣兩張戲飛今晚睇戲 (presumably 買): near zero. 偉員會: flagged, but the correct 員 too. Three examples measure nothing; both misses are tone-only swaps of common words.
+
+## 7. Masked retrain (not adopted)
+
+Question: did labelling uncorrected errors as correct cause the gap? The 2% of unchanged train characters that BiQwen scores highest (1,410,932; `p_u8 >= 14`) were ignored (`finetune_asr.py prepare --mask`).
+Same start, clips, seed, steps; dev and test files byte-identical.
+
+- Confirmed errors without 果欄 (34), at 3%: 29 before, 29 after, BiQwen 34. At 1%: 24 -> 25, BiQwen 31.
+- The one extra hit on the 35 as labelled is 果欄: it picked up BiQwen's false alarm.
+- Test split: section 5. The lower average precision may partly be uncorrected errors now counted as false alarms (not checked).
+
+So these negatives are not shown to be the main cause, in this form and at this sample size. It does **not** test whether better labels in general would close the gap.
+
+## 8. Open: where is the gap?
+
+Still not isolated. On v53 the shipped `12layer` catches 29 of the 34 confirmed errors at 3% of clean characters flagged (BiQwen2 34; 24 against 31 at 1%) and 0.42 against 0.49 on the 675-candidate set (section 6.4). The MLM-repaired arm of section 10 had 28 of 34 (23 at 1%) and 39% on the 675 set (difference -0.107, bootstrap 95% -0.149 to -0.063; `tmp/asr_electra_tok/eval_pretrain.out`). BiQwen2 is 4B parameters, ours 161M.
+
+**Update 2026-12-12:** on the larger v54 set (342 errors) distillation (section 12.1) cut the gap at 3% flagged from -0.096 to -0.053, and the 28-layer model, a Qwen3.5-0.8B student and more data did not close it (section 12). The dataset-versus-model question below is still open.
+
+**Changes tried so far** (details in sections 5, 7 and 10):
+
+| Change | Effect |
+|---|---|
+| 6 -> 12 layers | +5 points recall @0.5% FA |
+| Ignore 2% of unchanged characters that BiQwen2 scores highest (masked retrain, §7) | no change (29 of 34 again) |
+| Character vs BPE tokenization (§10) | tie |
+| Whole-word vs single-token masking (§10) | tie |
+| One pass of MLM on the cut base (§10) | +5 points recall @0.5% FA; 23 -> 28 of 34 at 3% flagged |
+
+**Confound found:** cutting 28 -> 12 layers breaks the base as a masked LM (76% -> 7.5% hidden characters right). All earlier detectors, and the gap analysis built on them, started from this cut, so part of the gap was ours to fix; the rebuild closed about 5 of the 11 missed errors (of 34) on the verified set.
+
+**Remaining candidate causes, untested:**
+1. *Dataset*: BiQwen2 catches errors the corrections never teach (those that need the whole sentence). Test: distillation. **The planned test below was not the one run (2026-12-11):** the run used t37 text and BiQwen2 soft targets *with the 227,349 gold corrections overriding them* and 250,927 clean minimal-pair twins added, started from a separately repaired base (`repair_12l.py`, KL to the 28-layer model) instead of `tok/keep_single`, and was scored on v54, not v53 (section 12.1). The fixed-in-advance reading (33-34 of 34 -> dataset) was therefore never applied. Original plan: Same 12 layers, rebuilt start (`tok/keep_single`), same clips and steps; the target for real clips is BiQwen2's stored score only (`full_biqwen2_v37.parquet`), no v39 labels; synthetic batches unchanged. Reading, fixed in advance, on the 34 errors at 3% flagged: 33-34 caught -> mainly the dataset; 30 or fewer -> mainly the model; 31-32 unclear. Also measure, on all 12,008 test clips, how many of BiQwen2's top-flagged characters the student also puts at the top.
+2. *Model size and depth*: Test: fine-tune all 28 layers (no cut) on the same corrections. Close to BiQwen2 -> depth is the limit, and the 12-layer model can be tuned for speed. **Run 2026-12-09 (§10): 0.737 against BiQwen2 0.839 at 3% on the 342 v54 errors, not close, so depth alone is not the limit.**
+3. *Labels*: the 34 errors came from a non-Qwen reader and one was false. Recheck with audio or another reader; read about 200 flags for true precision.
+
+Limits of the distillation test: failure would not separate "too small" from "lacks knowledge"; success could include copying BiQwen2's mistakes.
+
+**Run since:** rebuilt base -> synthetic pretraining -> distill is E12RS (section 12.1): +0.003 over E12R, so the two gains did not add up on v54. **Not run:** tests on the ASR you intend to check.
+
+## 9. Before relying on any number here
+
+- **Contamination with BiQwen's older eval sets:** v39 corrections probably include fixes from `v37_res` and other held-out sets; no clips were banned. Check by `seg_id` and text before scoring E1 / E3 / E4 / `v37_res`. (v53 clips are from the test split and are not affected by training.)
+- 5 of 500 sampled test sentences (1%) also occur in the pretraining text.
+- Thresholds are read off the test split's own scores. On v54 each model's 1% / 3% operating point is also read off that model's own scores on v54's clean characters (a fixed flag budget, fair between models, but not a held-out threshold; "clean" includes errors the raters did not list).
+- **v54 has now selected among about ten models** (E12, E6, E12MLM, E12CUT, E28, E12D, E12R, E12RS, Q35A, Q35B and blends), so small differences and the blend's lead (gap interval touching 0) are selection-biased and not final. A fresh sample is needed for a final claim.
+- **Holdout ban in the 2026-12-11 distillation data:** `prepare_distill_data.py` removed every clip, recording group and text of v52 test, v53, v54, `v37_res` and v44 (12,207 ids / 401 groups / 12,905 texts) from training, which answers the first bullet for E12D / E12R / E12RS and the Qwen3.5 students (same split). The original `12layer` was not trained with this ban. The decision data (section 12.3) was not checked against v54.
+- One dataset and one correction process; no other ASR system or audio domain tested.
+- Out of scope: inserted or missing text, digits, English.
+
+## 10. Tokenization and extra pretraining (2026-12-08/09)
+
+All arms: 12 layers, **no synthetic stage**, fine-tuned on the real corrections only (same clips, batches, 2 passes, lr 5e-5, negative weight 0.3, seed 0), scored per character. One run per arm. Not comparable one-to-one with the current model, which also had synthetic pretraining.
+
+| v39 test (2,350 errors) | char | BPE | char + 1 pass single-token MLM | char + 1 pass whole-word MLM | current 12L (synthetic + ft) |
+|---|---|---|---|---|---|
+| recall @0.1% FA | .513 | .517 | .558 | .528 | |
+| recall @0.5% FA | .724 | .717 | .778 | .776 | .80 |
+| recall @2% FA | .888 | .879 | .924 | .926 | .94 |
+| AP | .567 | .554 | .610 | .600 | .62 |
+
+| v53, 34 confirmed errors caught | char | BPE | + single | + whole-word | current 12L | BiQwen |
+|---|---|---|---|---|---|---|
+| 1% of clean chars flagged | 21 | 22 | 23 | 20 | 24 | 31 |
+| 3% flagged | 23 | 25 | 28 | 28 | 29 | 34 |
+
+- **Tokenization:** BPE (`ModernCantoneseBert-Large`) and character tie.
+- **Cutting 28 -> 12 layers breaks the base as a masked LM:** hidden characters right 76% (full) -> 7.5% (our 12 layers; small CPU sample of 4 windows); first 12 layers 13%, first 20 20%. **Every detector so far, including the current one, started from this damaged cut.**
+- **One pass of MLM on the cut model** (590M tokens, lr 5e-5) rebuilds much of it: single-token arm 72% right on single hidden tokens, word arm 54% on hidden words. It adds about 5 points at 0.5% FA, and on v53 at 3% flagged 28 against 23 (+0.147, bootstrap 95% +0.036 to +0.282).
+- **Whole-word masking adds nothing over single-token masking** here. This does not test a model pretrained with whole-word masking from the start (as `hfl/chinese-bert-wwm`).
+- **Not run:** rebuilt base -> synthetic pretraining -> fine-tune (do the two gains add up?).
+- **28 layers, uncut (2026-12-09, `tmp/asr_electra_tok/run_b_28l`, scores in `tmp/ws_group_detect/v54_n1000/`):** same recipe as the 12-layer arms (real corrections only, no synthetic stage, 2 passes, lr 5e-5), 357M parameters, one run. v39 test: AP .628, recall @0.5% FA .804, @2% .957. v54, 342 errors at 3% flagged: **0.737** against E12 0.743, E12MLM 0.678, E12CUT 0.605, BiQwen2 0.839 (28L - BiQwen2 -0.102 [-0.168, -0.070]; 28L - E12 -0.006 [-0.049, +0.045]). Depth does not close the gap to BiQwen2; synthetic pretraining on top of 28 layers and a second seed are not run.
+
+Files on `.51`, `nlp/artifacts/electra_ft/tok/`: the scripts `tokcmp.py`, `mlm.py`, `go.sh`, `go2.sh`. The checkpoints there (`run_{char,bpe,single,wwm}/`, `keep_{single,wwm}/`) were removed (section 11). Here, `tmp/asr_electra_tok/`: `eval_arms.py`, its outputs and the v53 scores; `run_char/` and `run_single/` still hold their `detector.pt`, and `run_b_28l/` the 28-layer run.
+
+## 11. Where this stopped (2026-12-09) and what was not done
+
+Work on this detector stopped here by decision. The shipped model is `tmp/asr_electra/12layer` (verified checksums in `SHA256SUMS`); `12layer_pretrain`, `6layer` and `asr_electra_mask2/run12_mask2` are kept here as well.
+
+**Removed on `.51`** (`nlp/artifacts/electra_ft/`): all detector checkpoints, including the tokenization and extra-pretraining arms of §10 (`tok/run_*`, `tok/keep_*`, `tok/base12_*`), the 28-layer base used for the cut tests, and the older 6-layer pretrain. Not kept anywhere: the rebuilt 12-layer bases (`keep_single`, `keep_wwm`). They are reproducible with `tok/mlm.py` (one pass, ~2.5 h on the pod) from `ModernCantoneseBert-Large-Char` and the 12-layer cut; the scripts (`tokcmp.py`, `mlm.py`, `go.sh`, `go2.sh`) stay on `.51`.
+
+**Ideas listed on 2026-12-09, and what happened (section 12 resumed the work on 2026-12-11/12):**
+1. Rebuilt base -> synthetic pretraining -> fine-tune: run as E12RS (repaired base + synthetic stage + distillation); +0.003 over E12R on v54, so the gains did not add up.
+2. Distillation from BiQwen2 scores and a full 28-layer fine-tune: both run (E28 in section 10, distillation in section 12.1), but neither is the clean dataset-versus-model test planned in section 8.
+
+**Still not run:**
+3. Would this model, fine-tuned with tags, beat `mt8`? Expected no: the earlier `kdA` student (6 of mt8's 28 layers) kept segmentation and POS but lost on names (NER F1 0.929 vs 0.950). A 12-layer student should match mt8 on words and POS at about a third of the compute and still lose on names. Direct test: `train_multitask.py` from the rebuilt base against the `kdA` numbers.
+4. Continued pretraining of the full 28-layer base with whole-word masking (single-token masking as control), then the mt8 fine-tune, scored on segmentation / POS / names against mt8. Expected little: the full base is not damaged (the cut one was), and whole-word masking tied single-token masking in §10. Possible exception: word segmentation. Smaller first check: half a pass per arm (~4-5 h total with the fine-tune; 28 layers need batch 32 with accumulation on the 40 GB pod).
+
+## 12. Distillation, a Qwen3.5 student, and a multitask decision model (2026-12-12)
+
+All numbers: v54 (section 1), 342 EITHER errors unless a BOTH column is shown (219 errors), instance recall at 1% / 3% of clean characters flagged, paired cluster bootstrap over 293 recordings (1,000 draws). Gaps are against BiQwen2 (EITHER 0.681 / 0.839; BOTH 0.758 / 0.895). **Each model's threshold is the 1% / 3% point of that model's own scores on v54's clean characters** (a fixed flag budget, not a held-out threshold; "clean" includes errors the raters did not list). v54 has now selected among about ten models (section 9), so small differences are selection-biased. Scripts and logs: `tmp/ws_group_detect/v54_n1000/` (`eval_v54_distill.py`, `eval_v54_q35.py`, `eval_v54_q35b.py` and their `.log` / `results_*.json`).
+
+**12.1 Distilling BiQwen2 into ELECTRA-12L** (idea 2 of section 11, 12-layer half; not the test planned in section 8). Checkpoints under `tmp/electra_12l_distill/` (`out_v1` = E12D, `out_v2` = E12R, `out_v3` = E12RS).
+
+Data (`prepare_distill_data.py`, `data/report.json`): 1,214,380 training rows (90.6M tokens; t37 text 1,064,185 rows, `text_orig` 115,949, v39 clean pair twins 34,246). Targets per character: BiQwen2's stored score `p_u8` (soft, 0-254) by default; **227,349 confirmed real corrections override it with 1.0**, and 250,927 clean minimal-pair characters (the fixed text and its +-3 context) with 0.0. Variants, Simplified, digits and English are ignored. Holdout ban: clips, recordings and texts of v52 test, v53, v54, `v37_res` and v44 removed (12,207 ids / 401 groups). Dev/test are the same v39 splits as section 5 (8,017 / 12,008 clips).
+
+Loss (`train_distill.py`): weighted BCE against the soft/gold target, plus 0.15 x MSE between the logit and the target's logit, plus 0.15 x smooth-L1 on the clip-maximum logit (keeps clip-level calibration); 2 epochs, batch 16,384 tokens. The three arms differ in start and mix (inferred from the step-0 dev metrics, `log.jsonl` and the scripts; the init paths are not in the logs):
+
+| arm | start | data mix | lr, steps |
+|---|---|---|---|
+| E12D (`out_v1`) | `12layer_pretrain` (cut base + synthetic pretraining; step-0 dev AP 0.15, like the synthetic-only 12-layer model of section 5) | real only | 3e-5, 19,568 |
+| E12R (`out_v2`) | repaired 12-layer base (`repair_12l.py`: masked-token CE + KL to the 28-layer model; fresh head, step-0 AP 0.004) | real only | 4e-5, 19,568 |
+| E12RS (`out_v3`) | repaired base + synthetic pretraining on it (`pretrain_synth_on_repaired.py`; step-0 AP 0.18) | 20% synthetic batches mixed in | 4e-5, 24,460 |
+
+| Model | @1% | @3% | BOTH @3% | gap at 3% (EITHER) |
+|---|---|---|---|---|
+| E12 (section 5) | 0.564 | 0.743 | 0.804 | -0.096 [-0.172, -0.069] |
+| E12D | 0.588 | 0.772 | 0.845 | -0.067 [-0.134, -0.041] |
+| **E12R** | 0.632 | 0.787 | 0.858 | -0.053 [-0.118, -0.026]; +0.044 [+0.006, +0.089] over E12 |
+| E12RS | 0.605 | 0.784 | 0.845 | -0.056 [-0.117, -0.025]; vs E12R +0.003 [-0.024, +0.024] |
+| E12R + E12RS blend | 0.623 | 0.798 | 0.858 | -0.041 [-0.110, -0.018] |
+| BiQwen2 | 0.681 | 0.839 | 0.895 | |
+
+Distillation helps (+0.044 over E12) and closes about half the gap; it does not close it. The synthetic stage on the repaired base (E12RS) adds nothing (+0.003): idea 1 of section 11 is answered. The 342 errors split WORD 216, NAME 101, missing/extra 11, other 9, particle 5.
+
+**Trade-off on the v39 labels** (test split, each clip scored alone, `log.jsonl` of each model):
+
+| model | AP | recall at 0.5% false alarms |
+|---|---:|---:|
+| `12layer` (section 5) | 0.62 | 0.79 |
+| E12D | 0.35 | 0.68 |
+| E12R | 0.33 | 0.66 |
+| E12RS | 0.36 | 0.69 |
+
+Switching the default to E12R trades v39 performance for v54 performance. The likely reason (not tested): E12R imitates BiQwen2's soft scores, which put weight on many characters the v39 corrections never list; those flags count as false alarms against v39 labels (v39 positives are only the corrections that were made), while v54's raters did list such errors. Do not compare E12R with section 5 numbers.
+
+**12.2 Qwen3.5-0.8B-Base student** (`tmp/qwen35_distill/bi35.py`). 18 of its 24 layers are Gated DeltaNet (causal), made bidirectional as `fwd(x) + a * flip(fwd(flip(x)))` per layer (learnable scalar `a`, init 0.5; flip reverses only valid tokens); full-attention layers get an explicit non-causal mask. bf16 + LoRA r64, per-character head, the same loss and soft/gold targets as section 12.1 (BCE + 0.15 logit MSE + 0.15 clip-max), same data split and holdout ban, 300k rows / 19M tokens, 1 epoch on the AISS pod (about 44 min). Self-test: a future token changes earlier states, pad leak 0, batch invariance about 0.
+
+| Model | @1% | @3% | gap at 3% |
+|---|---|---|---|
+| Q35A | 0.579 | 0.757 | -0.082 [-0.138, -0.056]; vs E12R -0.029 [-0.060, +0.009] |
+| 0.5 E12R + 0.5 Q35A (best blend) | 0.617 | 0.816 | -0.023 [-0.090, +0.000] |
+
+Speed: 288 clips/s on the pod slice, about the same as BiQwen2 (252), so **there is no speed gain**: any blend that includes this student costs at least as much as BiQwen2 alone (LoRA unmerged, torch conv fallback, two DeltaNet passes). Not tested: full 77M tokens, full fine-tune, the 2B model.
+
+**12.3 Multitask: detector + option scoring in the decision format** (`tmp/qwen35_distill/bi35_mt.py`; format from the [Hugging Face "decision" post](https://huggingface.co/blog/decision): `choice` question, one logit per option, cross-entropy). Each step is one detection batch plus one batch of decision items. An option's cost is the detector's maximum error logit over the substituted span; the answer is `softmax(-scale * cost)` over the options, loss = CE + 0.3 * BCE(span logit, option != label).
+
+Decision data (`tmp/decision_data/v3/`): train 66,877 / dev 1,421 / test 1,843. Types: G gold fix (written + fix + homophone distractors), CW clean random 2-4 character word, CC clean random character; alternatives are homophones by Jyutping with a variant filter (fold-equal pairs removed; 枝/支 and 僱/雇 added after audit). Clean-item alternatives were kept only if BiQwen2 flags the substituted span at >= 0.5 (scored on the pod, 211,353 sentences). **Gold fixes are never filtered by the teacher.** In audit 3 (two blind Claude raters, 300 items) the raters accepted the label on 99 of 100 fixes the first BiQwen2 filter kept and on 48-49 of 50 in each group it dropped (96-98%), so that filter discarded good fixes, including the errors the teacher cannot see. Clean items 100% correct. Residual gold-fix error about 1-4% (e.g. 宣 -> 選 should be 孫). Audit files: `tmp/decision_audit{,2,3}/`.
+
+Run B (`out_mt`, 600k detection rows, 2,389 steps, 125 min): dev choice accuracy 0.977, test 0.973 (G 0.953, CW 1.000, CC 1.000; CW/CC are easy by construction). On v54:
+
+| Model | @1% | @3% | gap at 3% |
+|---|---|---|---|
+| Q35B | 0.579 | 0.746 | -0.094 [-0.156, -0.062]; vs Q35A -0.012 [-0.040, +0.017]; vs E12R -0.041 [-0.076, 0.000] |
+| 0.5 E12R + 0.5 Q35B | 0.629 | 0.807 | -0.032 [-0.089, -0.003]; vs E12R +0.020 [-0.006, +0.053] |
+
+Doubling the detection data and adding the choice task did not move the detector (tie with Q35A): it plateaus near 0.75. Which of model knowledge (0.8B), LoRA capacity, or the bidirectional DeltaNet adaptation limits it is not tested; a full fine-tune, the 2B model, or a plain-attention Qwen3 would separate them.
+
+**12.4 Proposer test** (`tmp/proposer_test/`). 310 of the 342 errors have a same-length rater fix. Candidate pools are vocabulary words / characters (from 150k train clips) with the same Jyutping (exact) or the same toneless syllables (loose) as the written span.
+- **The pool misses most real fixes:** the rater's fix is in the pool for 43 of 310 (exact reading: 22). Only 98 of 310 fixes have the written span's Jyutping; 159 differ by one syllable, 50 by two. Real errors are mostly near-homophones, so homophone-only decision data covers about 14% of them.
+- **Ranking, with the fix always added to the options** (an oracle test, mean 2.7 options, mostly close to two-way): fix ranked first, Q35B 0.742, BiQwen2 0.894; fix scored better than the written text, 0.784 vs 0.858. Pool hits only (n = 43): 0.837 vs 0.953. The student is behind the teacher at choosing the fix, not only at detecting.
+- **Not checked:** whether v54 clips leaked into the decision training data (would inflate Q35B); the rater span may not be the exact error boundary.
+
+**12.5 Where this stands.** The **cheap** detector is E12R alone (0.787 at 3%, BOTH 0.858 vs BiQwen2 0.895; CPU-capable). The most accurate cheap-ish option, a 50/50 blend of E12R with a Qwen3.5-0.8B student, reaches 0.816 (Q35A) or 0.807 (Q35B) at 3%, 2-3 points under BiQwen2 with the gap interval touching zero, but it costs at least as much as BiQwen2 (the student runs at BiQwen2's speed), so it is an accuracy result, not a cost result, and v54 selection bias applies (section 9). The multitask idea is not ruled out (it costs the detector nothing), but its proposer needs near-homophone candidates and training negatives (one-syllable initial / final / tone changes kept if they form vocabulary words), a leakage check against v54, and a fresh holdout for final claims. Next steps, in order: near-homophone pool and rerun of 12.4; leakage check; full fine-tune or 2B to test the detector plateau.
+
+**12.6 Proposed next steps (outside review pasted 2026-12-12; figures re-checked against the v54 files, the reasoning is the reviewer's plus the notes below).**
+
+Gap on v54 at 3% flagged, in errors caught of 342: BiQwen2 287 (0.839), E12R 269 (0.787), E12 254 (0.743); the remaining gap is about 18 errors. By type (E12R vs BiQwen2): WORD 0.796 vs 0.861 (about 14 of the 18), NAME 0.851 vs 0.861 (about 1), and 25 other errors (11 missing/extra, 9 other, 5 particle) carrying the rest. 42 errors (12%) were missed by both E12 and BiQwen2 (counted for E12; not re-counted for E12R). Not re-checked: the claim that 23% (E12R) vs 25% (BiQwen2) of flags land on a labelled error.
+
+Proposed order, with checks:
+1. **Fix the measurement.** Build a fresh test set (v55, 300+ errors); v54 has selected among about ten models and its gap intervals are about +-5 points. Then run the fidelity check planned in section 8: how closely E12R reproduces BiQwen2's top flags on training clips versus held-out clips (poor on training clips = capacity or optimisation; good on training but not held-out = needs more or broader data). Not run.
+2. **More teacher-scored data**, since BiQwen2 can score any text (5M clips is about 5.5 h at 252 clips/s on the pod slice): more ASR transcripts, and clean text with near-sound-alike errors added (one initial / final / tone change that still forms a word; section 12.4 found real errors are mostly near-homophones).
+3. **Model size under distillation:** the 28-layer run (section 10) had no teacher targets. A distilled 28-layer run and a full (non-LoRA) Qwen3.5 fine-tune on the full 77M tokens have not been run.
+4. **Weight disagreements:** unlabelled positions BiQwen2 scores high and E12R low (the 46 BiQwen2-only hits are of this kind).
+5. **Cheap win now:** E12R + E12RS blend 0.798 at 3% (recovers about a fifth of the gap, two CPU models of about 39 ms per clip each). The Qwen blends (0.807-0.816) are not cheap (section 12.2).
+6. **To pass BiQwen2:** audio or ASR confidence; the 42 errors neither model catches look out of reach from text alone.
+
+Cascade (`cascade_v54.log`, E12 as the filter, not E12R): re-scoring only the top 50% of clips by ELECTRA score keeps 90% of BiQwen2's recall for a 1.4x / 1.7x / 1.9x speed-up if ELECTRA costs 1/5, 1/10, 1/25 of BiQwen2. 26% of v54 clips contain errors, so on cleaner traffic it could do better; not tested on unselected data.
+
+Notes added when recording this: (a) "all students stop at 0.75-0.79, so it is the training signal" mixes runs with different training: the 28-layer model had no teacher targets, and the Qwen3.5 student had LoRA and 19M tokens (Q35A). (b) **Doubling the teacher-scored detection rows for Q35 (300k to 600k, same kind of data) gave no gain**, so more data of the *same* kind is not shown to help; step 2 should add different data (near-homophone errors, other text), and step 1 decides whether data or capacity is the limit.
+
+**12.7 Closing the detector gap: fidelity check, heavier logit loss, distilled 28 layers, cascade (2026-12-12/13).** Files: `tmp/fidelity/`, `tmp/electra_12l_distill/{train_distill_v4.py,out_v4,out_v4_last,out_v5_28l_last}`, `tmp/ws_group_detect/v54_n1000/{eval_v54_r2,eval_v54_d28,cascade_r2}.{py,log}`.
+
+*Fidelity to the teacher* (share of BiQwen2's top-3% characters that the student also ranks in its top 3%; 3,000 random t37 training clips with gold-override positions excluded, vs the 1,000 held-out v54 clips):
+
+| model | training clips | v54 |
+|---|---:|---:|
+| E12 (never saw BiQwen2) | 0.50 | 0.51 |
+| E12R | 0.69 | 0.67 |
+| R2 (below) | 0.75 | 0.71 |
+
+E12R copies the teacher no better on clips it trained on than on unseen ones: it underfits the teacher, so more data of the same kind is not the lever (matches Q35A vs Q35B). Strong teacher flags are copied (teacher >= 0.5: 98% / 94% caught); the miss is in weak flags (v54 errors with teacher score 0.02-0.10: E12R catches 65%; 0.10-0.30: 87%; >= 0.6: 98%). On v54 at 3%: both 256, BiQwen2-only 31, E12R-only 13, neither 42. The 31 are mostly rare-vocabulary word errors (入味 -> 入寐, 立鋒 -> 立錐, 夫子之道 -> 夫子自道) with a low teacher score (median 0.075); E12R would catch 45% of them at 5% flagged and 94% at 10%. Teacher scores are stored in 1/254 steps and BiQwen2's own 3% threshold is 0.016 (step 4), so targets are coarse exactly where the gap sits (full-precision re-scoring not tried).
+
+*Runs* (`train_distill_v4.py` = `train_distill.py` plus saving the final weights as `last.pt`; the original keeps only the checkpoint that is best on v39 dev labels):
+- **R2** = E12R + 1 more epoch, lr 2e-5, logit-MSE weight 1.0 instead of 0.15 (`out_v4_last`; `out_v4` = best on v39 dev, R2B).
+- **D28** = all 28 layers (357M) from the uncut base, same data, logit weight 1.0, 2 epochs, lr 3e-5, final weights (`out_v5_28l_last`; about 55 min on the pod at 60k tokens/s).
+
+| Model | @1% | @3% | BOTH @3% | gap to BiQwen2 at 1% | at 3% | v39 test AP |
+|---|---|---|---|---|---|---|
+| E12R | 0.632 | 0.787 | 0.858 | -0.050 [-0.094, -0.006] | -0.053 [-0.118, -0.026] | 0.33 |
+| R2 | 0.640 | 0.795 | 0.863 | -0.041 [-0.084, +0.006] | -0.044 [-0.109, -0.021] | 0.46 (best-on-dev checkpoint) |
+| **D28** | 0.667 | 0.807 | 0.868 | -0.015 [-0.052, +0.023] | -0.032 [-0.094, -0.006] | 0.44 (best-on-dev checkpoint) |
+| 0.5 D28 + 0.5 R2 | 0.661 | 0.801 | 0.872 | -0.020 [-0.060, +0.017] | -0.038 [-0.095, -0.011] | |
+| BiQwen2 | 0.681 | 0.839 | 0.895 | | | |
+
+R2 - E12R at 3%: +0.009 [-0.007, +0.027]. D28 - E12R: +0.020 [-0.015, +0.057] at 3%, +0.035 [-0.006, +0.080] at 1%; D28 - R2 +0.012 [-0.026, +0.050]. No single step is significant on v54, but the direction is consistent: the 28-layer model without teacher targets scored 0.737 (section 10), with them 0.807, and at 1% flagged its gap to BiQwen2 is no longer distinguishable from zero. D28's CPU speed was not measured (about 2.3x the layers of the 12-layer model). One run each, same seed; v54 selection bias applies (section 9).
+
+*Cascade* (cheap model picks the clips BiQwen2 re-scores; `cascade_r2.log`): re-scoring the top 50% of clips keeps 0.90 / 0.92 / 0.93 of BiQwen2's recall with E12 / E12R / R2 as the filter (speed-up 1.4-1.9x); top 30% keeps 0.79 with R2. A better filter barely changes it; 26% of v54 clips contain an error, so v54 is a hard case and cleaner traffic was not tested.
+
+*Third pass for D28 (D28C, 2026-12-13).* One more epoch from D28's final weights, lr 1.5e-5, logit_w 1.0, new batch order (`tmp/electra_12l_distill/out_v6_28l_last`, pod `~/work/electra_distill/out_v6_28l`, final weights; `eval_v54_d28c.log`). v54 EITHER 0.675 / 0.816, BOTH 0.740 / 0.872, WORD 0.833 and NAME 0.842 at 3%. D28C - D28: +0.009 [-0.019, +0.024] at 1%, +0.009 [-0.014, +0.024] at 3% (3 errors of 342; not significant). Gap to BiQwen2: -0.006 [-0.052, +0.028] at 1%, -0.023 [-0.097, +0.003] at 3%; both intervals now include zero, but the 3% interval is wide and v54 has selected among many models. D28C - E12R: +0.044 [+0.000, +0.081] at 1%, +0.029 [-0.012, +0.066] at 3%. 0.5 D28C + 0.5 R2: 0.667 / 0.816, BOTH 0.881 at 3%. On the v39 dev split the pass did not help (final rec@0.5% 0.705 vs 0.692, AP 0.355 vs 0.365; train logit MSE 0.38 -> about 0.35), so more passes over the same data are unlikely to add much.
+
+*Not run:* D28 with more varied teacher-scored text (a train / held-out fidelity difference opened for R2: 0.75 vs 0.71); full-precision teacher logits; a fresh test set (v55).
+
+### 12.8 Confirmation on a fresh test set (v55, 2026-12-13)
+
+`tmp/ws_group_detect/v55_n1000/` (`prereg_v55.md` written and checksummed before any rater output or scoring; `eval_v55.log`, `results_v55.json`). Same protocol as v54: 1,000 new clips from the same held-out test split (seed 20261213, none in v53/v54; 279 recording groups, most shared with v54), two blind Claude raters per sheet, rater files frozen (`rater_md5.txt`) before scoring, models fixed in advance. 555 errors (EITHER), 465 listed by both raters; clip-level kappa 0.89 (higher than v54).
+
+| v55, EITHER (555) | @1% | @3% | gap to BiQwen2 @1% | gap @3% | BOTH @3% |
+|---|---|---|---|---|---|
+| E12 | 0.560 | 0.753 | -0.150 [-0.192, -0.106] | -0.106 [-0.136, -0.053] | 0.774 |
+| E12R (score.py default) | 0.643 | 0.780 | -0.067 [-0.108, -0.043] | -0.079 [-0.101, -0.032] | 0.809 |
+| R2 | 0.649 | 0.811 | -0.061 [-0.092, -0.029] | -0.049 [-0.067, -0.004] | 0.832 |
+| D28 | 0.681 | 0.840 | -0.029 [-0.052, +0.012] | -0.020 [-0.041, +0.025] | 0.867 |
+| **D28C** | 0.679 | 0.841 | -0.031 [-0.056, +0.002] | -0.018 [-0.039, +0.026] | 0.869 |
+| BiQwen2 | 0.710 | 0.859 | | | 0.888 |
+
+Pre-registered questions:
+1. D28C vs BiQwen2: at 3% it **matches** by the rule (within 0.03, lower bound -0.039 >= -0.06). At 1% it is **undecided**: the lower bound passes but the point estimate (-0.031) is just outside 0.03.
+2. E12R vs BiQwen2: **below** at both rates (upper bound < 0), as on v54.
+3. D28C - E12R: +0.036 [+0.012, +0.084] at 1%, +0.061 [+0.032, +0.080] at 3%: **better** than the current default at both rates. D28C - E12: +0.119 / +0.088, both significant.
+4. D28C - D28: -0.002 / +0.002 (the third pass adds nothing, as the v39 dev split suggested). R2 - E12R: +0.005 [-0.010, +0.043] at 1%, +0.031 [+0.011, +0.051] at 3%.
+
+By type at 3%: WORD (392) D28C 0.857 vs BiQwen2 0.878; NAME (137) 0.832 vs 0.839. The fixed BLEND (0.5 E12 + 0.5 BiQwen2) is below BiQwen2 on v55 (0.834).
+
+*Speed* (`v54_n1000/speed_d28.log`, local 3090, fp32 weights, the box was also serving other jobs): E12R 1,256 clips/s at batch 32, 8.3 ms one clip at a time; D28C (356M) 572 clips/s, 17.9 ms; CPU, 4 threads: E12R 136 ms/clip, D28C 313 ms/clip. D28C costs about 2.2-2.3x E12R. CPU times are about twice the 2026-12-09 measurement of `12layer` (80 ms at 16 threads) because of load on the box; read the ratio, not the absolute figures. BiQwen2 (4B) was not timed on the same hardware.
+
+*What this settles:* the distilled 28-layer model is the best cheap detector and is better than `12layer_v2` on unseen clips; at 3% flagged it is within 2 points of BiQwen2. Limits as v54 (Claude raters, no audio, same source and mostly the same recordings). `score.py` still defaults to `12layer_v2`; switching it is a decision for the maintainer.
+
+### 12.9 BiQwen2 scores brought up to final_v39 (2026-12-13)
+
+The stored BiQwen2 table `full_biqwen2_v37.parquet` scores the v37 text; v38/v39 changed the text of 35,085 clips (same 1,085,601 ids). Those rows were re-scored on winrex2 (RTX 3080 GPU 2, `vllm/vllm-openai:v0.25.1` image with torch 2.11 / transformers 5.13 plus `peft` 0.22, 8.1 min, 75 clips/s; job folder `winrex2:~/projects/bq_rescore_v39`, local `tmp/bq_rescore_v39/`). Parity on 1,000 unchanged control rows scored in the same run: 98.4% of characters byte-identical to the stored scores, 99.6% within 1/255, max difference 8/255 (bf16 batching). Result: **`tmp/qwen3_typo_ft/full_biqwen2_v39.parquet`** (same columns; every row outside the 35,085 identical to v37). On the changed rows the clip-max score fell from a median 0.79 to 0.23 (clips >= 0.5: 85% -> 37%), so most fixes removed what BiQwen2 flagged; the 37% still >= 0.5 have not been looked at. Dataset-wide, clips with a max >= 0.5 fall from 21.6% to 20.0%.
+
+### 12.10 What is still flagged in the changed clips (2026-12-13, one reader, no audio)
+
+12,795 of the 35,085 changed clips still have a BiQwen2 clip-max >= 0.5 (§12.9). A random 100 of them (`tmp/bq_rescore_v39/sample100.json`, seed 13; top-scoring character, context, the v37->v39 edit) were read by me against the text only, knowing which character BiQwen2 flagged (so anchored on it, and no heard Jyutping or audio used). Reading: about 86 of 100 look like a real remaining error (wrong character in context: transliterations such as 互級, 論剛, 肖澤宇, 職田信孝; garbled phrases; misread terms), about 4 look acceptable (正途, 一揸人, 底下, 階下囚), about 10 are unclear. This overstates precision because of the anchoring; it says that the flagged set is mostly not noise, not that 86% would survive a blind rating.
+
+Cause, in at least 15 of the 100: **the fix was applied to one occurrence and the same wrong string was left elsewhere in the clip** (尹錫月 vs 尹錫悅, 基顛 vs 基甸, 扁薦 vs 扁鵲, 織田信孝, 瑪嘉烈, 議息 vs 意識, 殘 vs 蠶, 解鈴還需係靈人 and others). Counting only edits whose wrong string is >= 2 characters (9,001 edits): in **473 clips the wrong string still occurs in the final_v39 text and BiQwen2 scores it >= 0.5** (list in `tmp/bq_rescore_v39/incomplete_fixes.json`; top: 文慧->旻憓 30, 思培->詩蓓 15, 意識->議息 13, 波嘢->般若 11, 喉糾->猴痘 8). This is a lower bound (single-character edits not counted) and some are legitimate uses (家政, 意識, another person called 文慧), so it needs the same context judging as the other term fixes. Nothing was changed in the dataset.
+
+### 12.11 Fix list for the partial fixes (2026-12-13; built, NOT applied)
+
+`tmp/bq_rescore_v39/fixlist/` (`build_req.py`, `run_clef.py`, `fixlist_v39_partial.parquet`, `audit_sheet.tsv` + `audit_key.json`). Candidates: an edit v37->v39 that replaced a >= 2-character string, where the same wrong string still occurs elsewhere in the clip's v39 text and BiQwen2 (full_biqwen2_v39) scores that occurrence >= 0.5 (guard 1): 529 occurrences in 473 clips (95 more were dropped by the BiQwen2 gate), 323 distinct (wrong, fix) pairs. Judge: clef (`/v1/systemone`), two options (written vs the fix already used elsewhere in the clip), the occurrence marked in the whole clip, heard Jyutping, one request per occurrence, no errors. Result: p(fix) >= 0.9 for 438, 0.5-0.9 for 72, below 0.5 for 19. Tiers by (clef, how often the wrong string occurs in the whole v39 text, a real-word guard): **tier 1** clef >= 0.9 and the string occurs <= 20 times in the dataset (garbles, rare names): 248 occurrences / 227 clips; **tier 2** clef >= 0.9 but the string is a common word (意識 10,358 times, 各自, 安裝, 神經, 碩士, 家政, 港紙, 信譽, 鼓動...): 190 / 175 clips; **tier 3** clef below 0.9: 91 / 77 clips. Blind audit sheet of 150 (60 tier 1, 60 tier 2, 30 tier 3, shuffled, tier hidden, key in `audit_key.json`): rate y / n / u in the last column. Rule to apply, as for the earlier term fixes: a tier is applied only after its audit sample passes (lower bound >= 90%); nothing was written to the dataset or the manifests.
+
+
+### 12.12 Partial-fix delta (tiers 1 and 2), built 2026-12-13, NOT applied
+
+Audit of the 150-row sheet (§12.11) rated by an Antigravity worker (agy, blind: sheets only, key files set to mode 000 meanwhile; `tmp/bq_rescore_v39/fixlist/agy_rater/`, md5s in `agy_rater_md5.txt`): tier 1 60/60 fix right, tier 2 60/60, tier 3 27/30 (3 u; lower 90% bound 77.4%, not applied). agy answered B on 147 of 150, so it separates nothing; my own unblinded-to-key but text-only read of 22 tier-2 and 30 tier-3 rows agreed (no clear false fix; doubts only on the u rows and #146 敎宗 variant). A model rating, not a human audit; the sample had no bad fixes, so it cannot estimate the false rate of tier 2.
+
+Delta: `tmp/ws_group_detect/v39_layer/v40_partial_delta.parquet` (script `build_v40_partial_delta.py`, md5 f2821ae62f87a2ae6647aefb369c715b): 402 clips / 438 edits, same schema as `v39_delta.parquet`, base = `final_clean_5-25s_v39.parquet`, all edits same length (tags/offsets unchanged, text_tagged rebuild asserted), note gets `+partial1`. Top edits: 文慧>旻憓 27, 思培>詩蓓 18, 意識>議息 13, 波嘢>般若 9. No apply script run; Genkai untouched.
+
+**Applied 2026-12-13 on the maintainer's go:** new Genkai layer `diar_run/final_v40` = `final_v39` + `v40_partial_delta.parquet` (402 clips, 438 edits). `_apply_v40_check.json` ok (110 shards, 1,085,601 rows, 402 delta rows, 0 other columns changed, digest `12cfeaf83ea2764b51831b5cbfd29b20` = expected), job 7821725 (job 7821503 wrote the shards but was killed for memory in the diff phase on b-batch-mig; rerun with `--workers 2`; the a-batch queue was 3 days). Manifest `final_clean_5-25s_v40.parquet`, ledger `text_ledger_v40.parquet`. `final_v39` is still on Genkai (not deleted, waiting for the maintainer). Scripts: `tmp/ws_group_detect/v39_layer/apply_v40.py`, `apply_v40_a.sh`. Genkai hand-off line added (backup `speech_dataset_handoff.md.before_v40`).
+
+final_v39 DELETED on Genkai 2026-12-13 on the maintainer's yes; final_v40 is the only layer (manifest v39 and ledgers kept).
+
+### 12.13 Proposer pilot with the BiQwen2 flag (agy gemini-4-neon-low), 2026-12-13 — measurement only
+
+`tmp/ws_group_detect/v57_flag_proposer/` (prereg_v57.md + md5s written before any proposal; build.py, run.sh, sheets/, proposals/, props.json, unlisted.json). Population: the 222 of 1,000 v54 clips where BiQwen2 has max p >= 0.5; 5 sheets; hint line marks chars p >= 0.5 in 【】; one agy neon-low session per sheet, all 5 valid (~0.6% of the weekly Gemini quota). These clips hold **183** known v54 errors with a same-length rater fix (132 clips). A first count of 95 was wrong (I indexed the instance list by clip number instead of index; `inst['clip']` is the 0-based index into S).
+- Proposals 221 (1.0 per clip). **Span found 153/183 = 83.6%; exact known fix 124/183 = 67.8% (Wilson 60.7-74.1%)** against 40/61 = 65.6% for the blind run (v46 pilot, other clips): no real gain from the hint. Several misses are acceptable alternatives (小鴻灣 -> 蠔 only the char, 循回 -> 循環 vs 輪迴, 移併 -> 夷平 vs 移平).
+- 60 proposals are not on the known list. My text + heard-Jyutping reading, approximate: about 45 right or plausible (亞外 -> 額外, 省候 -> 稍後, 屋住 -> 屋主, 收禮 -> 修例, 照乎 -> 似乎, 英經輪 -> 英京輪, 歐比 -> RB, 岸 -> 按, 百 -> 或, 兌 -> 意 ...), about 8 names I cannot check, about 7 doubtful (師承一 -> 詩成泣, 有殼 -> 遊學, 方意 -> 方姨, 細物 -> 細密 ...). Raw precision of unlisted proposals about 75%, below the 90% bar in the prereg; the clef/qwen judge step (rule R', which gave 96/96 right on the blind run) was NOT run here.
+- Reading by the prereg rule: the hint does not help (recall within noise of blind; raw precision under 90%). The blind format stays; the judge step is what makes proposals safe. Next step if wanted: run the judge (both orders, p >= 0.7) on these 221 and read the passers.
+
+**12.13b Clef judge on the 221 proposals** (`v57_flag_proposer/judge.py`, `judge_out.json`; self-hosted clef, two options in both orders, p = probability of the proposed fix, rule = min over both orders; 442 calls, 0 errors). Min p >= 0.5: 195; **>= 0.7: 172 (0.77 per flagged clip)**; **>= 0.9: 112 (0.50 per clip)**. Of the 131 proposals equal to a known rater fix, 115 pass 0.7 and 79 pass 0.9 (judge misses some real fixes, e.g. 城報->成報 0.51, 功分->功勳 0.58). Passers at 0.7 not equal to a known fix: 37 unlisted + 20 on known errors with a different fix; my text-only read of the unlisted 37: about 32 right or plausible, doubtful 標準呢->標準嘅 (0.95, would break 標準呢一個月期), 細物->細密, 方意->方姨, 長晉->詳盡, 大喺->但係; at 0.9 the 19 unlisted look right except 標準呢->標準嘅. Caveat for the 12,000 changed-but-still-flagged clips: this population is a random sample of v37-era flagged clips, whereas those 12k already had fixes tried, so the yield there is probably lower. Not applied; no audit run.
+
+### 12.14 Pilot on the real still-flagged changed clips (agy neon-low proposer + clef judge), 2026-12-13 — measurement only
+
+`tmp/ws_group_detect/v58_real12k/` (prereg_v58.md + md5s before any proposal; build.py, run.sh, judge.py, rater/, rater_key.json). Population: 11,614 clips changed v37->v39, BiQwen2 (v39) max >= 0.5, heard available, not in v40 delta. 250 random (seed 58), 5 sheets, blind format. Proposals 368 (1.47/clip). Clef judge, both orders: **min p >= 0.7: 316 (1.26/clip); >= 0.9: 215 (0.86/clip)**.
+Precision: all 316 passers rated blind by an agy worker (A keep / B fix / u), judge scores hidden, plus 40 reversed decoys (transcript already carries the fix; right answer A): **decoys 40/40 A (rater is not biased to B)**; real passers **315 B / 1 u / 0 A** (0.997, Wilson 90% lower bound 0.986); band 0.7-0.9 101/101, band >= 0.9 214/215 (u: 音宅->陰宅). My own text-only read of a random 32 passers: about 28 right, 4 unsure (淋碩->冧石, 雕時->刁時, 細城->勢成, 禮韻->麗灣), 0 wrong. Proposer, judge and rater are all LLMs (correlated); the independent read is small. Projection to 11,614 clips: about 14,600 fixes at 0.7, about 10,000 at 0.9 (sample of 250, so wide); cost about 233 sheets = ~28% of one weekly agy quota (80% left on 2026-12-13) + about 34,000 judge calls. Not applied; a full run would still need the dataset audit (150 changes + 20 controls, new blind rater, Wilson lower bound >= 0.90).
+
+### 12.15 Full run on the still-flagged changed clips: proposals, judge, delta, audit (2026-12-14) — delta built, NOT applied
+
+`tmp/ws_group_detect/v59_full12k/` (prereg_v59.md + md5s: run rules before the run, delta/audit rules before the delta was built). Proposer: agy gemini-4-neon-low, v46 driver with the weekly floor set to 50% (maintainer: "stop when <50%"): **176 of 228 sheets = 8,800 of 11,364 clips** (the 250 pilot clips of §12.14 excluded) before the floor (49% left; started at 78%, about 41K tokens/sheet); sheet 79 failed 3x (invalid output), 167 stopped, sheets 179+ never started (about 2,500 clips left for a later week). 13,378 proposals (1.5/clip). Clef judge both orders (26,756 calls, 0 errors, ~5/s): min p >= 0.5 12,274; **>= 0.7 11,192 (1.27/clip, pilot 1.26)**; >= 0.9 7,708.
+Delta `v41_prop_delta.parquet` (script `build_v41_delta.py`, md5 14c8cc55bd005013a6119eaad1b4be73): guards Han-only, same length, span >= 2 chars (81 single-char dropped), old string unique in the clip (937 dropped); 156 length-changing + 112 non-Han dropped; **9,906 edits in 6,639 clips** (3,034 in band 0.7-0.9, 6,872 >= 0.9), no clip with laugh tags, note suffix `+prop1`, base text = v39 = v40 for these clips.
+Audit (new blind agy worker, sheets only, scores hidden): 150 random changes (75 per band) + 20 reversed decoys: **decoys 20/20 A; real changes 150/150 B** (band 0.7-0.9 75/75, lower 90% bound 0.965; band >= 0.9 75/75, 0.965; all 150: 0.982). My own text-only read of a random 40 of the 150: about 38 right, 2 unsure (非水->非常, 成族長->贈族長), 0 wrong. Proposer, judge and rater are all LLMs (correlated); the independent read is small. Needs the maintainer's go to apply as `final_v41` on top of `final_v40`.
+
+**Applied 2026-12-14 on the maintainer's go:** `diar_run/final_v41` = `final_v40` + `v41_prop_delta.parquet` (6,639 clips, 9,906 edits). `_apply_v41_check.json` ok (110 shards, 1,085,601 rows, 6,639 delta rows, 0 other columns changed, digest `f720b24b491b9029992dbda4f96a1940` = expected), job 7828414, 476 s. Queue lesson: a **short, small a-batch job (8 cores, 30 min) started within a minute** while the 3 h b-batch-mig copy showed a start estimate of 12-27; for a CPU-only apply submit `rscgrp=a-batch`, `vnode-core=8`, `elapse=00:30:00`, `--workers 2`; delete any duplicate queued copy before the first one writes. Manifest `final_clean_5-25s_v41.parquet`, ledger `text_ledger_v41.parquet`. `final_v40` is still on Genkai (waiting for the maintainer to say delete). Hand-off line added (backup `speech_dataset_handoff.md.before_v41`).
+
+final_v40 DELETED on Genkai 2026-12-14 on the maintainer's yes; final_v41 is the only layer (manifest v40 and ledgers kept).
+
+### 12.16 Fresh error-rate measurement on final_v41 (2026-12-14) — measurement only
+`tmp/ws_group_detect/v60_errrate_v41/` (prereg_errrate_v41.md, result.md, score.log). 200 random clips of the v41 text (minus the v37-residual and v44 clips), two fresh blind Claude readers, my third pass. **Rater 1 16.5% (12.0-22.3), rater 2 20.5% (15.5-26.6) of clips with >= 1 wrong written word; union 24.0%, intersection 13.0%, kappa 0.64; confirmed by my reading 47/200 = 23.5% (18.2-29.8), about 255,000 of 1,085,601 clips.** 57 distinct errors, 54 real / 3 unsure / 0 false; WORD 37, NAME 17; about 1.0% of characters wrong. v44 on v39: 26.0 / 28.0 (union 30.5, intersection 23.5, kappa 0.82); the lower figures are not a measured improvement (v40+v41 touch 0.65% of clips, 3 of these 200; raters differ, interval about +-6 points). The sample is sealed: its errors are not fed into a fix list.
+
+### 12.17 Name lane: propagation, Clef-2, final_v42 (2026-12-15)
+- BiQwen2 catches only 5/17 name errors of the sealed v60 sample (>= 0.5); a rare/common sound-pair miner covered 1/14 (not useful).
+- **Propagation lane:** the 1,918 audited v40/v41 fixes (old >= 3 chars) repeated at their other occurrences (31,203 places), decided per occurrence by Clef-1 (Genkai c-batch, 1 H100, 5.4 req/s) and Clef-2 (pod :8012, ~6 req/s; corr 0.89): 19,600 places pass both at 0.7. Audit 1 (170 items, agy Gemini) was void: decoys 18/20; the failures sat in band C (old occurs 201-1000 times: 美國家->美國嘅, 為主要->為咗要). Audit 2 (bands A <= 50 and B 51-200 occurrences, 100 new items + 20 shuffled decoys, Claude Sonnet 5.5 via agy): A 49/50, B 49/50 (Wilson 90% lower 0.915), decoys 20/20; my read of 40: 0 clearly wrong. Applied as final_v42 (11,765 edits / 11,435 clips, digest 77eac088..., note `+prop2`); final_v41 kept. Files: tmp/ws_group_detect/v61_names (prereg_prop_audit*.md), v39_layer/build_v42_delta.py, apply_v42.py.
+- **Clef-2 vs Clef-1:** as judge on the 310 v54 known errors (both orientations) 92%/98% vs 87%/93% (3 vs 11 would-break-right-text). As detector (clip level, 1,000 v54 clips) AUC BiQwen2 0.850, Clef-2 0.844, Clef-1 0.753; per error found: BQ 43%, Clef-2 55%, union 64% (names 40/53/59). Clef-2 flags ~2.4x more clean-looking clips.
+- **v63 pilot (Clef-2-flagged, BQ-unflagged clips):** 32.5% of 4,000 random clips flagged; 250 -> 114 agy proposals, 0.32 passers/clip; audit (Claude rater, shuffled rerun) real 53/56, decoys 13/14 + 1 u, lower bound 0.873 < 0.90: not approved. The first sheet (decoys at positions 1-14) was void.
+- Gemini weekly quota was 17% on 2026-12-15; agy Claude models (claude-sonnet-5-5-medium) use a separate quota and served as blind raters.
+
+### 12.18 Error-rate measurement on final_v42 (2026-12-15)
+Fresh sealed sample of 200 clips (tmp/ws_group_detect/v64_errrate_v42, excludes the v37, v44 and v60 samples). Raters: 21.5% / 19.0% (union 25.0%, intersection 15.5%, kappa 0.71). My read of the 59 distinct errors: 45 real, 12 unsure, 2 not (有騙徒, 冇錯 valid). Confirmed clip rate 19.5% (14.6-25.5). Pooled with v60 (47/200 on v41): 86/400 = 21.5% (17.8-25.8), about 233k of 1,085,601 clips (193k-280k). Types: WORD 48, NAME 9 of 59 (v60: NAME 17 of 57). v42 changed 1.05% of clips, so v60 vs v64 is within sampling noise, not a measured improvement. Not used for any fix list.
+
+### 12.19 Fable proposer on the leftover flagged clips -> final_v43 (2026-12-15)
+- Fable (lean headless `claude -p`, no tools/settings/session, instructions + sheet inline) as proposer: 24k tokens vs 83k as a Claude Code subagent; on the 222 v54 clips / 183 known errors exact fix 63.4% (neon-low+hint 67.8%, Opus 54.1% and Sonnet 41.0% on sheets 1-2/all), span found 86%. Dirs v65-v67.
+- v68: 52 sheets / 2,564 leftover BiQwen2-flagged clips of v59, $27.61, 3,786 proposals; Clef-1 (Genkai) + Clef-2 (pod) both orders: both >= 0.7 -> 2,685 edits / 1,760 clips after guards. Blind audit (Claude subagent, shuffled decoys 19/20 + 1 u): band >= 0.9 75/75 (0.965), band 0.7-0.9 71/75 (0.886, not built).
+- Sound check (from the 偽元 -> 會員 case, heard ngai6 jyun4 = 藝員): the audit judged "plausible and better", not "matches the sound". Added a guard: drop an edit when the old text's toneless Jyutping occurs in the heard Jyutping and the fix's does not (263 of 1,759). Result: final_v43 = final_v42 + 1,496 edits / 1,173 clips (`+prop3`), digest 5cc080a2..., job 7836636 (438 s). final_v42 kept.
+
+### 12.20 Tags, word lists and rarity as error signals (2026-12-15, measurement only)
+Full report: [tagger-error-signal-report.md](tagger-error-signal-report.md). On the 310 known v54 errors (wrong vs fixed text): an impossible-POS check flags 24 vs 8 (about 6 to 8% of errors); a 78k-word list plus rarity flags 37% vs 24% with 43% of ordinary clips flagged (too noisy); Votee document-frequency rarity (T = 5) flags 18% vs 5% with 14% of ordinary clips flagged (precise, low recall). About 88 to 90% of the 23,569 audited fixes had a rare or unknown wrong form; sense-only homophones are about 6% of known errors. Lean (GaakziKG) was not used: its clause builder gave no edges on these clips.
+
+### 12.21 Retry of the 3,353 flagged-but-uncorrected clips with Clef-2 (v70, 2026-12-16)
+
+`tmp/ws_group_detect/v70_retry_c2/` (`prereg_v70.md` before any request; `analyse.py`). Population: the 11,364 BiQwen2-flagged clips of v59 minus every clip with an applied edit in v41/v42/v43 = 3,353 (2,127 agy-proposed, 1,226 Fable leftover); 8,011 flagged clips were already corrected. Only 1,436 agy proposals exist for those clips (the rest got none); scored with Clef-2 on the pod in both orders (2,872 requests, 0 errors); the 1,380 Fable proposals on them reuse the v68 Clef-2 scores. Clef-2 min p >= 0.7 on 1,139 of the 1,436 agy proposals (79%, against 41% for Clef-1). After the v43 guards (Han-only, same length, span >= 2, old string once, sound guard): **1,187 proposals on 986 clips survive**, of which Clef-2-only passes (Clef-1 below 0.7, never double-judged) are 741 proposals (agy 467: 328 at >= 0.9, 139 at 0.7-0.9; Fable 274: 190 / 84), and Fable proposals both judges passed but that sat in the unaudited-fail 0.7-0.9 band of min(c1,c2) are 446. The agy Clef-1 passers (585) were all dropped earlier by the guards (old string not once, single character), which is why none of them was applied. Nothing built or applied: single-judge Clef-2 passes are an unaudited class (the v68 0.7-0.9 band failed at 0.886) and need a blind audit first.
+Audit (2026-12-16, pre-registered in `prereg_v70.md`, one blind Sonnet rater, 75 real + 20 reversed decoys from the Clef-2 >= 0.9 / Clef-1 < 0.7 class of 518): decoys 19/20 A + 1 u (rater valid); real **68/75 B = 0.907, Wilson 90% lower bound 0.836 < 0.90: FAIL, not built** (agy 42/47, Fable 26/28). The 7 misses were 6 `u` and 1 `A`, all on names or rare words (長埋浩園, 偉能工程, 雅礱, 阿甲, 禤惠儀, 普縉; 柏林寺 rated A), where a text-only rater cannot decide. Not re-tuned; the sealed samples were not used.
+Maintainer note on the misses (2026-12-16, not used to re-score the audit): 長埋浩園 is the verb 長埋 plus the noun 浩園, and 阿甲 is 阿根廷足球甲級聯賽 (Argentine Primera Division), so two of the seven `u` answers are very likely correct fixes the text-only rater could not know. The heard-sound check does not separate old from new for any of the seven (four are exact homophones, three match neither). Next: a fresh pre-registered audit of the remaining 423 proposals of the class with a rater that can look names up.
+Votee n-gram check of the 7 misses (df = documents in the 6.7M-doc index, `v70_retry_c2/votee_out.tsv`, descriptive only, not used to re-score): 長埋號院 0 -> 長埋浩園 90; 阿夾 1 -> 阿甲 467; 禤惟怡 0 -> 禤惠儀 1,227; 雅龍 7 -> 雅礱 91 (four fixes clearly supported); 偉能工程 0 / 0, 柏林子 1 -> 柏林寺 2 (uninformative); 普進 3,014 -> 普縉 353 (old is the commoner string). Rater accuracy by count class over all 75 real items: new >= 5x old 43/47, new <= old 18/20, between 7/8.
+Audit 2 (2026-12-16, pre-registered in `prereg_v70.md`; fresh 75 + 20 decoys from the remaining 423, rater shown Votee document counts of both options alone and next to the neighbouring characters, no web): decoys 20/20 A; real **70/75 B = 0.933, Wilson 90% lower bound 0.869 < 0.90: FAIL, not built** (agy 42/45, Fable 28/30; misses 2 `A`: 龍獅頂尖, 展玉; 3 `u`: 嘴着/墜着, 修園/修元, 宣流/休閒). Audits 1 and 2 are separate samples (68/75 and 70/75); pooled 138/150 = 0.92 is a post-hoc figure, not a pre-registered pass. The class (Clef-2 >= 0.9, Clef-1 < 0.7, 518 proposals, about 440 clips) is not applied.
+
+### 12.22 Sound-near candidate proposer test on the known errors (v71, 2026-12-16)
+
+`tmp/ws_group_detect/v71_proposer_test/` (`prereg_v71.md` before the lists were built; `step1.py` alignment + candidates, `evaluate.py`; evaluation only, nothing applied). Data: the 291 known errors with heard Jyutping; 270 in scope (span of 2-4 characters, same length as the fix). Method: align the clip's heard syllables to the text's Jyutping (DP), take the heard window of the span, brute-force the 56k-word list (words.hk + segmentation lexicon) with a weighted syllable distance, keep the 50 nearest.
+- **Vocabulary is the limit:** the true fix is a word of the list for only 84 of 270 (31%); for those the sound list contains it in the top 50 for 89%. So the candidate list holds the fix for 75 of 270 = 28% (top-10: 25%, top-1: 18%). Names, rare words and transliterations are absent (the Votee `auto_words.txt`, 53k words, lacks them too).
+- **Sound scorer:** hand-set costs and a phonetic-feature scorer (`sound2.py`: vowels as height/backness/rounding targets, diphthongs as two targets so au~ou 0.25, n~l 0.25, ng~null 0.25, coda classes) give the same recall (75 vs 72 in the top 50). Costs learned from heard-vs-reference confusions on 12,368 clips (`learn_sound.py`) saturate (the recogniser rarely confuses au/ou), so they were not used.
+- **Ranking the 75 items where the fix is in the list** (written string included as a competitor), top-1 / top-3: sound only 31% / 77%; Votee context counts (two characters each side) 37% / 72%; masked-LM gain (ModernCantoneseBert) 41% / 63%; Clef-2 pairwise against the written form 65% / 91%; sound + context counts 57% / 84%; sound + masked-LM 63% / 85%; **logistic regression on all signals, 5-fold by item: 84% / 99%** (weights: sound 2.97, Clef-2 logit 0.70, context counts 0.29, masked-LM 0.05, written-string prior -1.37). Votee count of the string alone is useless (5% top-1).
+- Clef-2 as one 80-way choice (item 77) was poor (樞紐 0.06); pairwise against the written string works.
+End to end this is 63 of 270 in-scope errors found at rank 1 (23%), capped by the vocabulary. Next: a name/rare-word vocabulary mined from text (dataset corpus + Votee counts) so the pool covers the 69% of fixes that are not list words.
+
+### 12.23 Mined vocabulary + sound-near proposer, end to end on the known errors (v72, 2026-12-16)
+
+`tmp/ws_group_detect/v72_vocab/` (`prereg_v72.md` before the build; `mine.py`, `pool.py`, `evaluate2.py`). Vocabulary: every 2-4 character string of the dataset texts (v39 text, minus the 6,515 sealed / evaluation base clip ids) with count >= 3 and PMI >= 4 at every split point: 1,859,500 strings (62k / 489k / 1.31M of 2 / 3 / 4 characters). Sound pool: vectorised weighted syllable distance (`sound2.py`) over the 56k list words plus the mined strings (ties broken by corpus count).
+- **Coverage of the 270 in-scope known fixes:** list 31%, mined vocabulary 48%, either 56%; of the 186 fixes that are not list words, 37% are in the mined vocabulary (e.g. 蕭澤頤, 黃碧如, 費茲傑羅, 小蠔灣).
+- **Recall by sound alone:** fix at rank 1 28.5%, top-10 45.9%, top-50 49.3% (list only: 27.8%), top-500 52.6%.
+- **Ranking the 133 items with the fix in the top 50** (written string included as a competitor), rank 1: sound only 30%; Votee context counts 37%; masked-LM 40%; Clef-2 pairwise 77%; sound + context counts 53%; **logistic over all signals (5-fold by item) 89% (top-3 98%)**; weights: sound 3.05, Clef-2 logit 0.84, context counts 0.33, written-string prior -1.22, list-word -0.64. Corpus count alone 11%, Votee count of the string alone 9%.
+- **End to end over all 270:** right fix at rank 1 for 44% (top-3 49%), against 23% with the word list alone. Limits: the span is given (this is not detection); 44% are still out of reach of the vocabulary (counts < 3, low cohesion, or the string never appears elsewhere in the corpus); the model is trained and cross-validated on the 133 in-list items only; 50 Clef-2 pairwise requests per span.
+
+### 12.24 Sound-near proposer on the 3,353 waiting clips (v73, 2026-12-16)
+
+`tmp/ws_group_detect/v73_live_proposer/` (`prereg_v73.md` before the run, audit rules appended after the counts and before sampling). Spans = BiQwen2 characters with p >= 0.5 (runs of 2-4 characters as one window; a single character gives 2- and 3-character windows); heard window by DP alignment; 10 nearest by sound over list + mined vocabulary; stage-1 (sound + Votee context + corpus count, frozen on the v72 items; 5-fold check 91% top-3, bar 85%), top 3 per clip to Clef-2 pairwise (10,047 requests, 0 errors), frozen final logistic; guards as v43.
+- Counts: 9,560 windows over 3,349 of the 3,353 clips; 5,085 windows with a candidate; guards dropped 1,302 (sound) + 643 (old not once); 2,364 clips with a proposal; P >= 0.5 1,589, >= 0.8 1,049, >= 0.9 815, >= 0.95 644.
+- **Audit (seed 73, 75 real + 20 decoys from P >= 0.9, blind text-only rater, Votee counts shown): real 54/75 = 0.720 as B (13 u, 8 A), Wilson 90% lower bound 0.628 -> FAIL (bar 72/75). Decoys 17/20 as A, below the pre-registered 19/20, so the rater is void by the rule as well.** Not applied, nothing proposed for a delta.
+- Misses are mostly garbled or heavily wrong sentences where the span is not the real error (啦嚇毀->啊委聘, 個囪->哥羅, 耍名->寫明) and plausible-looking one-character fixes the rater would not commit to (動話->動畫, 案危->安危, 巡市->巡視 answered A/u). Known-error ranking (89% at rank 1) does not transfer because there the span was the true error; on the live set the span is a BiQwen2 flag and a good share of those flags are not errors or are not 2-4 character word errors.
+
+### 12.25 v73 proposals with three gates (v74, 2026-12-16)
+
+`tmp/ws_group_detect/v74_gated/` (`prereg_v74.md` before sampling; gates chosen after the v73 audit and its post hoc diagnosis, disclosed). Gates on each window's best candidate, before one proposal per clip: written string matches its heard window (d_old <= 1.0), new string has Votee neighbour support (context score > 0), Clef-2 pairwise >= 0.5 alone. 5,085 window bests -> 3,140 after guards -> 361 clips after the gates (P >= 0.9: 316; 39 of them were in the v73 audit and were excluded). Audit: fresh seed 74, 75 real + 20 reversed decoys, Opus blind rater, Votee counts on the sheet.
+- **Real 60/75 = 0.800 as B (12 u, 3 A), Wilson 90% lower bound 0.714 -> FAIL (bar 72/75). Decoys 20/20 (rater valid).** Not applied.
+- Misses: the three A answers are name variants (漆鹹->漆咸, 埃菲->艾菲 twice); the 12 u include proposals that look right to me (案哋->我哋, 共共->公共, 沙號->稍後, 莉沙->莉莎) and some that are not (惡高->角度, 馮嘅->放假, 區釣->機構, 家顛->階段). Up from 0.72 (Sonnet rater, ungated) to 0.80, still short of the bar.
+
+### 12.26 Strict filter + two-order judge, whole-set audit (v75, 2026-12-16)
+
+`tmp/ws_group_detect/v75_strict/` (`prereg_v75.md` before the judge run). Filter chosen post hoc from the 150 audited items of v73/v74 (context score >= 3, Clef-2 pairwise >= 0.9, P >= 0.99, not audited before): 54 clips; the reversed-order Clef-2 judge (p >= 0.9 in both orders) dropped none. Audit: all 54 + 20 reversed decoys, Opus blind rater.
+- **Real 54/54 as B (Wilson 90% lower bound 0.952), decoys 12/20 as A (4 B, 4 u) -> by the pre-registered rule the rater is VOID, so the 54/54 does not count.**
+- Why the decoys failed: I drew them from the other gated proposals, whose "right" side is a proposal, not a verified fix. The four B answers are 電話 vs the simplified-character form 电话, 人士/人事, 一本/日本 and 只係/資係, i.e. at least three are ambiguous or arguably right as shown. A rater that answers B to everything would also score 54/54, so the result cannot be read until decoys with known truth are used.
+- Not applied. Next (pending the maintainer): re-rate the same 54 with 20 decoys taken from the known-truth set (known310 corrections, fix shown as the transcript's own writing).
+
+### 12.27 Re-rating the v75 set with known-truth decoys (v76, 2026-12-16): PASS for this set
+
+`tmp/ws_group_detect/v76_rerate/` (`prereg_v76.md` before the sheet). Same 54 proposals; 20 decoys from the 133 known-error corrections of v72 (fix shown as the transcript's own writing); a fresh Opus rater.
+- **Decoys 20/20 (rater valid). Real 53/54 as B = 0.981, Wilson 90% lower bound 0.921 >= 0.90: PASS.** The one miss is a "can't tell": 腳事 -> 各自.
+- Scope: the pass covers exactly these 54 clips (whole-set audit, none of them in the v73/v74 audits; the filter that selected them was chosen post hoc from those two audits, which is disclosed in `prereg_v75.md`). It says nothing about the other flagged clips: the broader P >= 0.9 classes failed (v73 0.72, v74 0.80).
+- Not applied. If the maintainer says go: delta of 53 edits (drop 腳事->各自), apply script with the v43 guards, as the earlier layers.
+
+### 12.28 final_v44 delta built, NOT applied (2026-12-16)
+`tmp/ws_group_detect/v39_layer/`: `build_v44_delta.py` -> `v44_prop_delta.parquet` (md5 7df5f85c1af917543ccc392d91c72716) = **53 same-length edits / 53 clips** (the v76-audited set minus 腳事->各自; note `+prop4`) on the final_v43 text; the local reconstruction of v43 reproduces the recorded digest 5cc080a2... (check passed), expected digest after v44 **02aa30646f66e282453c58dd876233ee** (`v44_digest.txt`). `apply_v44.py` (copy of apply_v43 with the layer names changed, compiles) and `apply_v44_a.sh` (a-batch, 8 cores, 30 min, `--digest` set). Nothing copied to Genkai, nothing submitted.
+- My own read of the 53 (context printed): most are clearly right (港匯弱勢觸發弱方兌換, 財經事務及庫務局, 言之鑿鑿, 華維迪, 譚德塞, 梵蒂岡, 福岡, 何漢權, 推翻); a few I cannot confirm from the sentence alone and would check or drop: 步足->捕捉 (probably 競步), 金將->今仗, 雲漢->環看, 人時->人士, 法嚟->法例.
+
+**final_v44 APPLIED 2026-12-17 02:12 JST on the maintainer's go ("apply all 53"):** Genkai job 7843412 (a-batch, 8 cores, 519 s). `final_v44/_apply_v44_check.json` ok = true, 110 shards, 1,085,601 rows, delta_rows 53, other_cols_differ 0, wrong 0, changed_not_in_delta 0, manifest_differs 0, digest `02aa30646f66e282453c58dd876233ee` = expected. Files copied with equal md5 (delta 7df5f85c..., apply_v44.py 0d152dfb..., apply_v44_a.sh 5f29dff8...). Manifest `final_clean_5-25s_v44.parquet`, ledger `text_ledger_v44.parquet`. `final_v43` (62 GB) kept; the hand-off file was not updated.
+
+### 12.29 Alignment gap and Qwen3-ForcedAligner on Genkai (2026-12-17)
+- Known-error check (270 in-scope items): written string far from its DP heard window (cost > 1.0) in 31; in 18 of those the true fix matches that window (real different-sound errors such as 話哋->我哋, 個人性->冇人性), so the gate `d_old <= 1.0` of v74 removes some true fixes; a local re-search around the DP window moved only 3 windows. The window must come from somewhere other than DP against the 1-best phone string.
+- **Qwen3-ForcedAligner-0.6B set up on Genkai** (`$DATA/aligner/`: venv python 3.12 with qwen-asr, torch 2.15.0+cu132 works on the c-batch H100; weights in `model/`; `setup_aligner.sh`, `prep_audio.py` + `prep_audio.sh` (final_v44 audio -> 16 kHz wav by seg_id), `align_known.py` + `align_known.sh`). Known-error clips: 222 distinct clips found of 291 items. Run: 291 items, 0 errors, 54 s on one H100 (job 7843632); output is character-level timestamps (268/291 clips all single-character units, the rest merge digits/Latin), unit text equals the clip text in 291/291, monotonic in 291/291. Output `tmp/ws_group_detect/v77_aligner/align_known.json`.
+- Not yet done: run22 on the time slice of each span and the comparison with the DP window (fraction of true fixes whose sound matches the window).
+- **Aligner slice test (2026-12-17, `tmp/ws_group_detect/v77_aligner/`: `slice_run22.py`, `eval_slice.py`).** Span time range from the aligner, audio slice (+0.5 s each side) recognised by the local run22 (:8090), sub-window of n syllables chosen by the written string. On the 270 known errors it is NOT better than the DP window: true fix matches the window (<= 0.5) 198 vs 201, candidate pool top-50 recall 125 vs 133; with +0.15 s padding it is worse (173 / 117). On the 103 live windows of the v73 P >= 0.9 band that were far from the heard sound (DP: written far in all 103): in the slice the written string becomes near (<= 1.0) for 18 (e.g. 係道->杜拜: slice `hai6 dou6` = the written 係道, so the proposal was bogus), the new string still matches the slice (<= 0.5) for 47 (DP 80), the window changes for 60. Many far cases do not change (夾縫->甲午, 至甚甚->至甚高, 狗賜人->九泉之: sound agrees in both windows), so for those alignment is not the cause. Use: as a consistency check, not a replacement.
+- **Gate test on the 150 audited items (pre-registered `prereg_v77_gate.md`, post hoc, 2026-12-17):** keep a proposal only if the new string matches both the DP window and the aligner slice (<= 0.5) and the slice does not prefer the written string by more than 0.3. Kept 128: 102 judged B (80%) vs 114/150 (76%) overall; dropped 22: 12 judged B, 10 misses (11 "new far in slice", 9 "new far in DP", 2 "slice prefers written"). It removes 10 of the 36 misses but loses 12 of the 114 right fixes (練考->技巧, 唔喐->唔郁, 複核->覆核, 做成->造成, ...): an even trade, not worth a fresh audit. The audited misses are mostly not alignment problems; the aligner stays a diagnostic.
+
+### 12.30 Sound scorer v3 (2026-12-17)
+`tmp/ws_group_detect/v71_proposer_test/sound3.py`: the rime is compared as a sequence of segments (vowel, glide i/u, nasal, stop) by edit distance with phonetic-feature costs (vowel substitution weight 0.6, nasal~stop 0.35 for same place, nasal~glide 0.55, glide deletion 0.35, coda deletion 0.45); syllabic `m4`/`ng5` parsed as such; onsets and tone as in `sound2.py`. Pairs (distance, old `sound2` -> v3): lau4~lou5 0.35 -> 0.38, gaam1~gaau3 1.00 -> 0.65, hung4~hou4 1.04 -> 0.71, wai2~wiu2 0.50 -> 0.68, ng5~m4 2.4 -> 0.40, aa1~a1 0.15 -> 0.10. Effects: candidate pool recall of the true fix unchanged (top-1/10/50: 77/124/133 -> 77/124/132 of 270); written string "far" from its heard window (> 1.0): known errors 32 -> 28, live P >= 0.9 band 103 -> 83. Not wired into the v73 pipeline (v73/v74 used `sound2`); a future run would pick it up by setting `sound2.syld = sound3.syld`.
+
+### 12.31 Can't-tell / keep sheet and ear-check page (2026-12-17)
+`tmp/ws_group_detect/v78_cant_tell/`: 37 items from the v73 / v74 / v76 audits that the blind rater answered "can't tell" (26) or "keep" (11); `sheet.md` (text sheet), `key.json`, and an ear-check web page (`build_page.py`, `server.py`, run `python3 server.py 8816`, page `pub/`): per item the sentence with the written text marked, the proposal, heard Jyutping, Votee counts, an audio player for the span +-0.8 s (times from the Qwen3 forced aligner) and for the whole clip, buttons R (proposed is right) / K (keep) / ? (cannot tell). Answers append to `answers.jsonl` as they are clicked. Not yet answered.
+
+### 12.32 伊利沙伯 spelling decision -> final_v45 delta built, NOT applied (2026-12-17)
+Maintainer decision (2026-12-17): the Hong Kong form is 伊利沙伯 and must be consistent. final_v44 text had 伊莉沙伯 369, 伊莉莎伯 169, 伊麗莎伯 153, 伊麗沙伯 17, 伊利沙伯 155 (the Queen, the hospital, school, a hall, Tudor Elizabeth all appear). `tmp/ws_group_detect/v39_layer/build_v45_delta.py` -> `v45_name_delta.parquet` (md5 b5bcb7bdcdef7c4fab06a0181243e77c): **708 same-length replacements / 615 clips** (every `伊[莉利麗][沙莎]伯` -> 伊利沙伯; note `+name2`), the local rebuild of final_v44 reproduces the applied digest 02aa3064..., expected digest after v45 **63cde96ec8d6e0d3b9bac106dc958b0b**; `apply_v45.py` + `apply_v45_a.sh` (compile; not copied to Genkai, not submitted). Not touched: the 白 forms (伊麗莎白 81, 伊莉莎白 33, 伊莉沙白 21, 伊麗沙白 7, 伊利沙白 1) and 伊莉莎 / 伊麗莎 without 伯.
+- Why the blind rater could not decide 漆鹹/漆咸 (v74 item #12): the Votee counts on the sheet come from a simplified-character index, so both options collapse to the same string (漆咸) and show identical counts (2480 / 0 / 1109). Check: 2 of the 150 audited items and 24 of the 5,085 window bests have this property (8 of the 815 in the v73 P >= 0.9 band); for those the sheet and the proposer's context score carry no evidence. The 4-character name 伊利沙伯 (S4) was never in the counts either, because the sheet shows the 2-character neighbours only.
+- **Ear check done by the maintainer (2026-12-17), all 37 answered** (`tmp/ws_group_detect/v78_cant_tell/answers.jsonl`, scored copy `answers_scored.json`). Of the 37 items the blind rater did not accept: proposal right 10 (樣處->喺處, 埃菲->艾菲 x2, 沙號->稍後, 漆鹹->漆咸, 班令->頒令, 共共->公共, 從亮->叢亮, 謝漁->謝瑜, 楊代斯->楊代思), partly right 1 (案哋->我哋 inside 早我哋), keep the written text 5 (雷寶 is the robot's name, 下晝, 底想, 似水 in 陳兵似水, 巡市), cannot tell 5 (names), **proposal wrong while the span is a real error, with the real words typed by the maintainer: 16** (個囪->籮柚, 耍名->二十名, 家顛->次按危機 / 三十五加, 區釣->區要, 動話->孫東話, 蓮話->蔡若蓮話, 勝規->十四五規劃 ...). So my reading ("many of these look right") was too generous: only 10-11 of 37 were right.
+- **True precision of the broad proposer** (rater B plus the maintainer's R): v73 59/75 = 0.787 (Wilson lower 0.700), v74 65/75 = 0.867 (0.789), pooled 124/150 = 0.827 (0.770). Still below the 0.90 bar, but about 7 points better than the rater scores. The 16 wrong-proposal items are real errors with known correct words: a small gold set of failures for the proposer (vocabulary and span extent: the right word is often longer or shifted).
+
+### 12.33 Analysis of the ear check: where the proposer fails (2026-12-17)
+Rater "can't tell" (26) vs the maintainer: proposal wrong 13, right 6, keep written 3, can't tell either 3, partly 1; rater "keep" (11): wrong 3, right 4, keep 2, can't tell 2. So about two thirds of the rater's "can't tell" were bad proposals (the maintainer's reading agrees with the rater's doubt), not rater weakness.
+The 16 wrong proposals (the maintainer typed the real words) by failure type:
+1. **One character wrong inside the window (8):** 耍名 (true 二十名: 耍->十), 家顛 (家->加), 勝規 (勝->四), 惡高 (惡->岳), 區釣 (釣->要), 騸雞 (騸->蒜), 案危 (案->按), 莉沙 (莉->利 in 伊利沙伯). The proposer replaces the whole 2-character window with another word, so it never proposes the one-character substitution; these characters are homophones or near-homophones of the true one (rank 2-60 among ~5,200 characters by sound).
+2. **True error is next to the flagged span (3):** 龐 (after 啦嚇毀), 國 (before 蓮話; 蔡若蓮), 選 (before 動話; 孫東話): windows only cover the flagged characters.
+3. **Different length or not recoverable (5):** 借購到 -> 即係較早, 冚棒 -> 冚棒冷 (missing character), 個囪 -> 籮柚, 腳事, 乒鈴嘭唥 (onomatopoeia).
+Also: 5 "keep" cases where the proposer changed text that was valid (雷寶 a robot name, 似水 in the idiom 陳兵似水, 巡市, 下晝, 底想): no check that the written string is already a word or a fixed phrase. 5 cannot-tell cases are person names.
+**Character-slot test** (8 single-character cases, `tmp/ws_group_detect/v78_cant_tell/char_test.py`): candidates = characters within sound distance 0.45 of the heard syllable, scored by the masked language model (ModernCantoneseBert) at that position: the true character is in the sound-near set for 5 of 8 (the heard syllable differs more for 耍/十, 惡/岳, 釣/要); among those the language model ranks it 1 (騸->蒜), 1 (莉->利), 2 (案->按), 7 (勝->四), 68 (家->加). So a character-slot candidate generator plus a context scorer is a viable direction, but the language model alone is not enough (top-1 in 2 of 8): it needs Clef-2 pairwise or counts on the top few, and a wider sound set for 1/3 of the cases.
+
+### 12.34 Character-substitution + extended-window proposer test (v80, 2026-12-17)
+`tmp/ws_group_detect/v80_char_proposer/` (`prereg_v80.md` before running; `gen_score.py`; Clef-2 stage run on Genkai because the pod portal was unreachable). Test set from the ear check: 12 wrong-proposal items with a one- or two-character true error, 9 items the maintainer judged right, 5 keep-written items. Generator: single-character substitutions at positions a-1..b-1 (variant `pre`) or a-1..b (`plus`; adds the character after the span, needed for 龐->謗) with characters whose reading is within sound distance 0.45 of the HEARD syllable (<= 100 per position), plus whole-word windows (2-4 characters, mined vocabulary + list) that contain the span. Stage A = masked-LM gain - 3 x sound distance; stage B = Clef-2 pairwise vs the written region (changed region +-1 character).
+- **Generation:** the true fixed text is among the candidates for 17 of 21 (`plus`; 16 for `pre`), 14 of 21 inside the top 60 of stage A. About 200-440 candidates per item.
+- **Selection is the bottleneck:** stage A puts the fix first for 2 of 21 (top 8: 6). With Clef-2 on the top 60: top-1 6/21, top-3 8/21 (`plus`); pre-registered top 8 only: top-1 5/21 (`plus`), 4/21 (`pre`). Per group (top-1): wrong-proposal items 3/12 (S17, S20, S32 found at rank 1; S21 at rank 4), right items 3/9 (S10, S29, S15 first; S14, S19 third). Clef-2 pairwise ranks easy cases badly (莉->利 rank 30, 惡->岳 34, 騸->蒜 34): many sound-near candidates pass it with high probability, so the order among them is noise.
+- **Keep items:** no change reached Clef-2 p >= 0.9 (best 0.50 / 0.67 / 0.80 / 0.89 / 0.58), so false changes were not a problem here (5 items only).
+- Compared with the old proposer on the same 12 wrong-proposal items (it proposed a wrong word for every one of them), the new generator finds 3-4. Not good enough to apply; next step identified: score candidates with evidence that discriminates among the many sound-near ones (Votee counts of the region with its neighbours, corpus counts), and/or a pairwise tournament among the candidates that pass Clef-2.
+
+### 12.35 Votee context counts + head-to-head round (v81, 2026-12-17)
+`tmp/ws_group_detect/v81_rerank/` (`prereg_v81.md` before running). Same 26 items / 60 candidates per item as v80. Round 1 = Clef-2 p + 0.5 x delta of mean log1p Votee counts (region alone, +2 left, +2 right, +-1; simplified index); keep top 10. Round 2 = Clef-2 pairwise between all pairs of the top 10 (both orders, 2,340 requests on Genkai), ranked by mean win probability.
+- Gold (21 items) top-1 / top-3: Clef-2 alone (v80) 6 / 8; counts alone 2 / 3; round 1 (Clef-2 + counts) 3 / 8; **round 2 head-to-head 7 / 8** (wrong-proposal items 3/12, right items 4/9).
+- Counts do not help: as a ranking signal they are weaker than Clef-2, and the blend lowers top-1 (6 -> 3) and loses a gold from the top 10 (10 -> 9 of 21). Head-to-head works as intended inside the pool: gold is in round 1's top 10 for 9 of 21 and wins first place in 7 of them.
+- With a live gate (winner Clef-2 p >= 0.9 vs written and delta counts > 0): only 2 of 21 gold fixes pass, 8 other items would receive a wrong change; the 5 keep items stay unchanged. So the gate is not usable: the confidence of the winner does not separate right from wrong.
+- Reading: after sound candidates are generated, the rest of the problem is the choice among near-homophones, which needs knowledge of the specific entities and phrases (蔡若蓮, 孫東, 次按危機); neither Clef-2 nor mined counts have it. 12 of the 21 error spans have no fix reachable in the top 10 even with all the machinery.
+
+### 12.36 Evaluation plan for the next proposer test (2026-12-17, from an outside review; plan only, nothing run)
+The v80/v81 numbers (generator 17/21, top-1 7/21) come from a development set of 21 items picked from known proposer failures and successes. They show failure modes, not reliability. Next test, to be pre-registered (md5) before any sampling:
+1. **Frozen fresh set**, separate from the 21 and from the 150 audited items: detector-flagged clips plus a uniform random sample of clips, stratified by failure type; correct text and audio reviewed by the maintainer BEFORE the proposer is scored (uncertain gold = excluded and counted, not scored as a win or loss).
+2. **Four outcomes recorded separately per item:** (a) error found and localized (incl. next to the flagged span, wrong alignment); (b) correct fix generated, and if not why (span length, vocabulary gap, name/phrase absent, sound cutoff, needs different heard transcription); (c) rank of the correct fix, whether the written text stayed in the pool, whether other candidates were indistinguishable by sound/context; (d) abstention on valid originals and uncertain cases (false proposals and "cannot tell" separate from missed fixes).
+3. **Report** candidate recall, top-1, false-proposal rate, abstention rate, overall and by category.
+4. **Automatic changes** need the existing bar on the exact final decision rule, fresh data, no tuning on the audit set: blind audit, Wilson lower bound >= 0.90, "cannot tell" = miss. Abstain rule: propose only when signals agree; ambiguous homophones and names go to human review.
+5. A curated name/phrase list needs its own coverage and false-match evaluation before it counts as evidence. Interim use of the proposer: human-reviewed suggestions (ear-check page).
+
+### 12.37 Homophone-pair gate test (v83, 2026-12-17)
+`tmp/ws_group_detect/v83_homophone_gate/` (`prereg_v83.md`, md5 in `md5.txt`, written before computing). Items: the 150 audited items with corrected labels (ear-check answers replace the rater). Homophone pair = same length and summed sound distance <= 0.15 (identical or tone-only difference): 116 of 150, of which 103 right (89%). Gate (fixed in advance): proposed-region count >= written-region count AND max(+2 left, +2 right) context count of the proposed >= 3 x (written's + 1).
+- Gate pass: 56 pairs, **54 right (96.4%, Wilson 90% lower bound 0.898)**; gate fail: 60 pairs, 49 right. So the gate lifts precision from 89% to 96% but keeps only 54 of the 103 right pairs (52%), and its lower bound (0.898) is just under the 0.90 bar.
+- The two wrong passes are 動話->動畫 (true: 孫東話, a name) and 下晝->下週 (valid colloquial word, the more frequent word wins). The gate fails right pairs mostly because the written side's context count is 0 and the proposed side's is also 0 (names, rare words): 49 of 60 failures are right.
+- Non-homophone items (34): the same gate passes 18, of which 12 are right (67%): the gate does not transfer to different-sound pairs.
+- Caveat: the 150 items were drawn from proposals already filtered by v73/v74, and the audit set was used to design these checks (the gate itself was fixed before computing, but the population is not fresh). Next valid test: the v82 fresh set.
+
+### 12.38 Fresh evaluation set v82 and the tone-shape measurement (2026-12-17)
+- **Fresh frozen set** `tmp/ws_group_detect/v82_fresh_eval/` (`prereg_v82.md`, md5 `3903e1d751dec0234728593a0b4df491`): 150 clips of final_v44 outside every earlier test set, 75 detector-flagged (BiQwen2 pmax >= 0.5, three strata of 25 by pmax tertile, cuts 0.695 / 0.863) + 75 uniform random, seed 20270117, shuffled, arm in sealed `arm_key.json`. Review page `pub/` served by `server.py` on port 8817 (OK / ERR + typed correct text / cannot tell); audio extracted on Genkai (job 7849432). Answers in `answers.jsonl`. The maintainer has no time for all 150; so far only chat answers: F001 知乎 -> 至富 (`zi1 fu1`; 有錢/富有 context), F002 先活 -> 鮮活 (Votee 11,729 vs 187; 空運鮮活 209 vs 空運先活 0). Proposer NOT yet run on this set; its rule must be pre-registered separately first.
+- **F001 shows the tone cost is wrong:** `sound3` gives every tone mismatch 0.1 (知乎 0.1 vs 至富 0.2 on heard `zi1 fu1`).
+- **Recogniser tone confusions** (`v82_fresh_eval/tone_conf.py`, 4,000 random clips, 236,843 same-base syllables, text g2p tone vs heard tone): exact tone 93-97%; largest confusions 3>6 3.4%, 5>6 3.1%, 1>3 2.4%, 4>6 2.1%, 5>2 1.8%, 6>3 1.4%. Distance schemes vs the 30 off-diagonal confusion rates (Spearman): maintainer's shape classes (level 1/3/6, rising 2/5, falling 4; within 0.3 / across 1) rho -0.36 (p 0.053); Chao start/end pitch (55,25,33,21,23,22; Euclid) rho -0.56 (p 0.001). Conclusion: a pitch-distance tone cost fits better than a flat cost; tones are not "unreliable" (the prompt wording was too pessimistic). Not yet wired into the scorer or tested for pool recall.
+- Text-side noise: the measurement includes real text errors and g2p errors, so true recogniser confusion is somewhat lower.
