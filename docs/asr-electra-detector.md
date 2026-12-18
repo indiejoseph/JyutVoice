@@ -44,7 +44,7 @@ Needs torch, transformers 5.x and tokenizers; no download. Checked on `.50` on C
 
 ```bash
 cd ~/projects/JyutVoice/tmp/asr_electra
-~/projects/jev-test/.venv/bin/python score.py "偉員會今日開會討論呢件事。"          # default model (12layer_v2) prints  偉@0:0.97;  --model 12layer prints  偉@0:0.81 員@1:0.58
+~/projects/jev-test/.venv/bin/python score.py "偉員會今日開會討論呢件事。"          # default model (28layer since 2026-12-13) prints  偉@0:0.97;  --model 12layer prints  偉@0:0.81 員@1:0.58
 ~/projects/jev-test/.venv/bin/python score.py --threshold 0.5 < transcripts.txt
 ```
 
@@ -707,3 +707,10 @@ Decision after §12.54 (Codex review agreed): the tier threshold was chosen afte
 **Frozen pipeline:** `gen_frozen.py` (candidates within sound distance 0.15, n-gram pool `vocab_big.json`) -> `bq_input.py` + `run_bq.sh` (BiQwen2 re-score on winrex2 GPU 2) -> `rank_judge_frozen.py` (rank by round(p_new,1), sound, masked-LM gain; top 3; Clef meaning judge both orders) -> `propose_v91.py` (p >= 0.9 both orders, sound guard <= 0.6, Han only, inside span, edited region p < 0.5, covering n-gram count >= 5, variant-only changes abstain, changed characters canonicalised to the most frequent t2s variant, Qwen3.8-27B keep/replace second judge: tier A >= 0.8, tier B 0.7-0.8).
 **Scoring rules fixed in advance:** correct = maintainer's final text equals the proposal up to variant characters (else both readers typed the same fix); "cannot tell" excluded and also reported as worst case; proposal on a reader-clean clip not confirmed by the maintainer = wrong; primary metric tier A precision, Wilson 90% lower bound vs 0.90; no change after sampling.
 **Status:** candidate generation running on 3 CPU shards (about 6.5 GB each, `frz_partial_*.jsonl`). Remaining: BiQwen2 scoring, ranking/judging, proposals, two blind readers on all 450 clips (sheets must not show which clips got proposals), maintainer audio check of up to 40 proposals (tier A first), scoring and report.
+
+### 12.56 External review (Gemini) of the proposer and what was checked (2026-12-18; v91 untouched)
+Review pasted by the maintainer. Checked against the repo and data, not taken on trust:
+- **Confirmed:** the `score.py` default was stated inconsistently (line 47 still said 12layer_v2; fixed to 28layer, the 2026-12-13 decision). 朝鮮戰爭 does occur later in the same clip as 隨先戰爭 (G011), so an in-clip consistency scan would have caught it from text alone. 節度使 is a frequent word (436) that the inside-span gate blocked (G002). The binary KEEP/REPLACE judge has no "error but cannot tell the fix" state: all 49 dev proposals had second-judge p >= 0.5, and the wrong ones (萬客, 聞, 泗, 途) are exactly cases where a human would say "broken, need audio".
+- **Not confirmed:** G058 has no 松島 later in the clip (the claim of a later self-correction there is wrong). 理基 has count 95 in `vocab_big.json`; that it is only a slice of longer words was not verified.
+- **Adopted as the next-iteration plan (after v91 reports, no change to the frozen v91 run):** (1) in-clip and same-recording consistency scan; (2) offline measurement of how many dev false proposals disappear with whole-word span relaxation, boundary-cohesion filtering of the n-gram table and an explicit NEITHER / NEED_AUDIO outcome; (3) a text-only whole-sentence proposer fine-tuned on the audited edit pairs (see `docs/qwen4-clef2-qlora-plan.md`); (4) audio listening only for the NEED_AUDIO bucket (forced-aligned span, candidate-conditioned scoring, F0 for tone pairs). The split of §12.13-12.56 into `docs/asr-proposer.md` is deferred until v91 finishes, to avoid moving sections mid-run.
+- Caution on the reviewer's numbers: the "~85% / 10-15% need audio" shares are estimates, not measurements from this repo.
