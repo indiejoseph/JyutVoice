@@ -753,3 +753,16 @@ Wrong tier A: 尖->錢 (maintainer typed 羊毛氈), 師->死 (typed 陳老師),
 **Cautions (important):** the PMI threshold was chosen on these same labels, so 18/18 is an in-sample result and says only that the feature separates in this set. Checked on the 17 audio-checked v90 proposals (a different, older rule): PMI >= 3 keeps 5 of 8 right and 3 of 8 wrong, a much weaker separation, so it may not hold. The yield falls from 29 to 18 proposals per 450 clips (4%), i.e. about 3.4 correct fixes per 100 clips against 5.6 for tier A. A fresh one-shot test with a 90% Wilson bound needs about 30 proposals, i.e. about 750 new clips.
 **Not built, and why:** (a) generation from written-character pronunciation with a looser sound limit (CPU generation of 450 clips took about 1.5 h; a recall change that needs its own test); (b) relaxing the inside-span gate by +-2 characters (adds 2 unlabelled winners, no evidence of benefit); (c) in-clip anchor (the first version of the feature fired on 鮮戰 inside 朝鮮戰爭 and gave a false support, it must require the whole edited word, not a window); (d) joint editing of repeated occurrences (H316, H164 show the per-occurrence proposals already cover it).
 **Status:** v92 rule not frozen, nothing applied, no `final_v46`.
+
+### 12.60 v92: written-character candidates and a looser sound limit do not raise pool recall (DEV, 2026-12-19)
+`tmp/ws_group_detect/v89_coverage/gen_recall.py`, `gen_recall.log` (about 20 min CPU). Question (Gemini review, §12.56/12.57): does generating from the written characters' own pronunciation, and/or loosening the sound limit of 0.15, put more correct fixes into the candidate pool? Test on the 36 known errors (v82 + v90 gold) that are same-length, heard-aligned and have a flagged span next to them (29 non-name); only whether the fix is in the pool, not end to end.
+| generation | fix in pool (all / non-name) | mean candidates per span |
+|---|---|---|
+| heard, limit 0.15 (v91) | 27/36 / 23/29 | 92 |
+| heard 0.25 | 28/36 / 24/29 | 129 |
+| heard 0.35 | 28/36 / 24/29 | 199 |
+| heard 0.15 + written 0.15 | 27/36 / 23/29 | 105 |
+| heard 0.25 + written 0.25 | 28/36 / 24/29 | 146 |
+| heard 0.35 + written 0.15 | 28/36 / 24/29 | 209 |
+**Result:** the only fix gained is 知乎->至富 (F001), by any limit >= 0.25; written-character generation adds none. The 8 that no setting reaches: 4 names (劉焰, 寶立行, 怡慶宮, 私->C letter), 體品->啟稟 (covered by the repeated-error lane), 態達->睇法, 跌至到->直至到, 位置嘢格->餵飼野鴿 (heard string too far or no vocabulary). Cost of the looser limit: +40% to +120% candidates for one extra fix in 36.
+**Decision:** not adopted. The candidate pool is not the binding constraint (75% of known errors are already in it); the losses are in names, in the judge's wrong picks and in clips where text cannot decide. The Gemini point on 知乎->至富 is right for that case (two tone mismatches), but one case does not justify the cost. v92 stays as §12.59 (cohesion gate, need-audio list); a fresh one-shot test needs about 750 new clips.
