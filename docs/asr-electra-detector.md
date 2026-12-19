@@ -1,4 +1,4 @@
-# ELECTRA-style sound-alike error detector: full record (written 2026-12-08, updated through 2026-12-12)
+# ELECTRA-style sound-alike error detector: full record (written 2026-12-08, updated through 2026-12-19)
 
 A per-character "was this mis-recognised?" classifier for Cantonese ASR transcripts, built on a few of the 28 layers of
 [`hon9kon9ize/ModernCantoneseBert-Large-Char`](https://huggingface.co/hon9kon9ize/ModernCantoneseBert-Large-Char). It marks positions; it does not propose corrections.
@@ -9,6 +9,7 @@ Names: **BiQwen2** (experiment notes) = **BiQwen3 v2 final** (`dataset-correctio
 
 State by date:
 - **2026-12-08/09, original model:** `12layer/` (12 layers, 161M parameters) fine-tuned on v39 corrections; `6layer/` (87M) is the smaller option. On v54 it is below BiQwen2 (0.743 vs 0.839 at 3% flagged, section 6 and 10). Why it is below is not known (section 8).
+- **2026-12-19, proposer state (sections 12.41-12.60; the detector above only marks positions):** the broad correction proposer is a REVIEW AID, not an auto-fixer. Best frozen version, v91 (BiQwen2 re-score ranking, Clef meaning judge, Qwen3.8-27B second judge): on 450 fresh clips tier A (second judge >= 0.8) was 25 right of 28 decided by the maintainer's audio (89%, Wilson 90% lower bound 0.76; bar 0.90 not met), section 12.58. v92 development (cohesion gate replacing the flawed count gate, need-audio list) reproduces 18/18 right on the same clips but is in-sample and unfrozen, section 12.59; wider candidate generation did not help, section 12.60. Applied to the dataset only through audited narrow lanes (repeated-error rules, 體品->啟稟 and similar), never from the broad proposer. Nothing built: no `final_v46`.
 - **2026-12-13, default changed again (maintainer's decision):** `28layer/` (= D28C, 28 layers, 356M, distilled from BiQwen2, sections 12.7-12.8) is now the default of `score.py` (threshold 0.26 = the same share of characters flagged on real ASR text as `12layer_v2` at 0.27, about 0.8%). Confirmed on the fresh v55 set: 0.841 vs BiQwen2 0.859 at 3% flagged, +0.061 [+0.032, +0.080] over `12layer_v2`; about 2.2x its cost (3090: 572 vs 1,256 clips/s). `--model 12layer_v2` stays available as the cheaper option.
 - **2026-12-11, default changed:** `12layer_v2/` (= E12R, distilled from BiQwen2, section 12.1) is now the default of `score.py` (threshold 0.27). It is better on v54 (0.787 at 3%) but **much worse on the v39 labels** (AP 0.33 vs 0.62, section 12.1), so the two models are not interchangeable.
 - **2026-12-09, work stopped** (section 11): the cut base was found damaged and one pass of MLM repairs part of it (section 10).
