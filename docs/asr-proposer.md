@@ -388,3 +388,24 @@ Files: `v92_dev/ctc/*.npy` (run22 log-probs per clip), `ctc_scores.json`.
 **Three classes for the review page (agreed after review, 2026-12-19):** (1) written text does not match the heard string and the proposal does: likely right, quick confirm (13 of 13 right, 3 unknown); (2) true homophone swap (written and proposal both match the heard string): audio cannot decide, needs meaning or entity knowledge (37 right, 7 wrong, 13 unknown); (3) tone or near-sound change (proposal does not match the heard string): weakest class, listen carefully (14 right, 11 wrong). The maintainer's answers on that page would also replace the reader labels, which cover 46 of the 82 labelled winners.
 **Maintainer correction while reviewing H087 (2026-12-19):** the word written 搮開 in 去搮開佢嘅口 (heard `we2 hoi1`) is 搲開. It is a real recogniser error that the v91/v92 proposer never saw: BiQwen2 gave 搮 p = 0.067 (below the 0.1 span threshold, so it was not a span), and 搲 was not in the candidate pool of the span it did flag (喪事, proposed 壯士). A rare colloquial character substituted by a look-alike one is a localization miss, the kind the detector under-scores because the character is rare. Corpus: 搮開 1 occurrence, 搲開 1.
 Reading note (maintainer, 2026-12-19): 搲 is read `waa2` in some dictionaries and `we2` in others. The pipeline's reading table `R` (built from the dataset's readings, count >= 5) holds both (`['waa2','we2']`, 19 occurrences), so either counts as a sound match; ToJyutping gives only `waa2`, so a text-side G2P (used for training labels, the forced-alignment pilot) would call a `we2` utterance a mismatch. 搮 is not in `R` at all (1 occurrence), so it could never appear as a candidate or a target of the character pool.
+
+### 12.63 Maintainer audio check of 58 v92 review clips: the three classes, and an exact-match rule (DEV, 2026-12-19)
+Page `tmp/ws_group_detect/v92_dev/pub` (port 8821, answers `review92_answers.jsonl`, scored in `review92_scored.json`): 58 clips carrying the 67 v91 span winners that had only reader labels; answers 42 suggestions, 12 typed, 4 "text is right", none "cannot tell" (typed answers scored right when they contain the proposed text inside a longer typed sentence: approximate). Together with the 40 v91 audio answers, **106 of the 112 span winners now have an audio label** (85 right, 20 wrong, 1 cannot tell; `winners_audio.json`).
+**Reader labels were unreliable for "no error":** winners where both readers saw an error there: 30 of 30 right by audio; where neither reader saw one: **9 of 14 right**; unknown: 12 of 23 right. So the reader-clean assumption (earlier sets: v89, v90, v91 non-audio rows) understated precision and the clean-clip false-proposal rates in 12.48/12.50 were too high.
+**The three classes (all 106):**
+| class | right | wrong | precision (Wilson 90% low) |
+|---|---|---|---|
+| 1: written does not match the heard string, proposal does | 15 | 1 | 94% (0.76) |
+| 2: both match the heard string (homophone swap) | 50 | 7 | 88% (0.79) |
+| 3: proposal needs a tone / near-sound change | 20 | 12 | 62% (0.48) |
+**Rules on the 106 audio-labelled winners (in-sample; the cut-offs were picked among about ten rules after seeing the labels):**
+| rule | kept | right | wrong | precision (low) |
+|---|---|---|---|---|
+| all winners | 106 | 85 | 20 | 81% (0.74) |
+| v91 tier A rule | 28 | 25 | 2 | 93% (0.80) |
+| v92 cohesion (PMI >= 3, second judge >= 0.8) | 18 | 18 | 0 | 100% (0.87) |
+| v92 need-audio list | 77 | 62 | 14 | 82% (0.73) |
+| **exact heard match (d = 0) + edited region p < 0.5 + inside span + PMI >= 3 + second judge >= 0.7** | **31** | **31** | **0** | **100% (0.92)** |
+| exact heard match, no PMI, second >= 0.8 | 26 | 25 | 1 | 96% (0.84) |
+The last strong rule ("v93 candidate") has a 6.9% yield (31 per 450 clips, about 6.9 correct fixes per 100 clips) against 4.0 for the v92 cohesion rule and 5.6 for v91 tier A, and the best lower bound so far. It combines three independent pieces of evidence (the heard string matches the proposal exactly, the covering word is cohesive in the corpus, the meaning judge agrees); but 31/31 is in-sample after rule selection, so it only says the idea is worth a fresh test, not that precision is 100%. A fresh test of it with the 72-of-75 tolerance needs 75 proposals = about 1,100 clips at that yield.
+**Status:** no rule frozen; nothing applied; no `final_v46`. The need-audio list stays a review aid: 82% right (62 of 76 decided), so a human confirms it quickly.
