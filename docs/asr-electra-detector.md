@@ -736,3 +736,20 @@ Pre-registered (`tmp/ws_group_detect/v91_fresh3/prereg_v91.md`, hashes before sa
 Wrong tier A: 尖->錢 (maintainer typed 羊毛氈), 師->死 (typed 陳老師), 眾->種 (typed 鄭重其事). Cannot tell: 九->谷 (long literary text). Wrong B: 死->駛 (typed 四百), 一->日 (text was right).
 **Readers vs audio:** of the 25 correct tier A proposals, 18 had both readers on the same fix, 3 one reader, 3 no reader error there, 1 readers differing: the readers missed about 1 in 8 of the real errors that the proposer found. Of the 3 wrong tier A proposals, 2 were on clips where no reader saw an error there.
 **Conclusion:** the frozen BiQwen2-ranked pipeline is much better than the v90 rule (tier A 89% against 47% on its audio check; the tier threshold was set on v89/v90 and now confirmed on fresh clips) but at 29 proposals the lower bound is 0.76, so it does not qualify for automatic application. It stays a REVIEW AID: tier A proposals can be shown first to a human, who confirms with audio. Yield: 29 tier A proposals on 450 clips (6.4%) i.e. about 1 in 15 clips; expected correct fixes about 5.6 per 100 clips at 89%. Nothing is applied to the dataset; no `final_v46` built. Known flaw still in this frozen run: the n-gram count gate takes the max over windows (§12.57), to be fixed in v92 with the other §12.56/12.57 items.
+
+### 12.59 v92 development: cohesion gate replaces the count gate (DEV ONLY, same clips as v91; 2026-12-19)
+`tmp/ws_group_detect/v92_dev/` (`feats.py`, `winners.py`, `propose_v92.py`, `winners_lab.json`, `proposals_v92.json`, `need_audio_v92.json`).
+**What was built:** (1) cohesion gate: of the 2-4 character windows containing the whole edit that occur >= 5 times in final_v44, the best PMI of the weakest split (counts from `vocab_big.json` and character counts) must be >= 3; this replaces the flawed max-count gate of §12.57. (2) A "need audio" list: span winners that pass the Clef, sound, Han, inside-span and edited-region gates but miss the cohesion gate or the second judge's 0.8 go to a review list, not to proposals. (3) Tier B dropped. Unchanged from v91: BiQwen2 ranking, Clef judge, variant canonicalisation, Qwen3.8-27B second judge.
+**Labels used:** all 112 span winners of v91 that pass the early gates: 40 with the maintainer's audio answers, the rest from the two blind readers (both same fix = right, neither saw an error = wrong, otherwise unknown).
+| rule on the 112 winners | kept | right | wrong | precision |
+|---|---|---|---|---|
+| no gate | 112 | 64 | 20 | 76% (28 unknown/cannot tell) |
+| v91 tiers A+B | 60 | 45 | 10 | 82% |
+| v91 tier A | 29 | 25 | 3 | 89% |
+| v92: cohesion PMI >= 2, second >= 0.8 | 23 | 22 | 1 | 96% |
+| **v92: cohesion PMI >= 3, second >= 0.8 (built)** | **18** | **18** | **0** | **100%** |
+| v92: PMI >= 4 | 13 | 13 | 0 | 100% |
+`propose_v92.py` run end to end on the v91 clips reproduces it: 18 proposals, all 18 right; 81 on the need-audio list (45 right, 16 wrong, 19 unknown: 74% of the decided ones).
+**Cautions (important):** the PMI threshold was chosen on these same labels, so 18/18 is an in-sample result and says only that the feature separates in this set. Checked on the 17 audio-checked v90 proposals (a different, older rule): PMI >= 3 keeps 5 of 8 right and 3 of 8 wrong, a much weaker separation, so it may not hold. The yield falls from 29 to 18 proposals per 450 clips (4%), i.e. about 3.4 correct fixes per 100 clips against 5.6 for tier A. A fresh one-shot test with a 90% Wilson bound needs about 30 proposals, i.e. about 750 new clips.
+**Not built, and why:** (a) generation from written-character pronunciation with a looser sound limit (CPU generation of 450 clips took about 1.5 h; a recall change that needs its own test); (b) relaxing the inside-span gate by +-2 characters (adds 2 unlabelled winners, no evidence of benefit); (c) in-clip anchor (the first version of the feature fired on 鮮戰 inside 朝鮮戰爭 and gave a false support, it must require the whole edited word, not a window); (d) joint editing of repeated occurrences (H316, H164 show the per-occurrence proposals already cover it).
+**Status:** v92 rule not frozen, nothing applied, no `final_v46`.
