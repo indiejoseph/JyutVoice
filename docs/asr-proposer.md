@@ -517,7 +517,7 @@ Frozen v93 run on the 1,140 fresh clips (1,272 spans; prereg and hashes in `tmp/
 ### 12.73 v93 RESULT: frozen one-shot test on fresh clips, maintainer audio check (2026-12-20): PASS
 Pre-registered set: the 70 proposals of the frozen v93 rule on 1,140 fresh clips (12.72; audio page `v93_fresh4/pub`, answers `review93_answers.jsonl`, scored result `audio_result_v93.json`). Every proposal was checked by the maintainer's audio, no readers, no tier or path shown.
 **Result:** right 68, wrong 1, cannot tell 1 (J1023 外資園>愛知縣). The one wrong is J0032 (採源>菜園): the edited region is right but the maintainer typed 菜園村 where the proposal wrote 菜園邨 (counted wrong under the strict full-sentence rule). J0376 (或>物) was unanswered on the page; the maintainer confirmed in conversation that 物 is correct (logged as an answer with a note).
-- decided: 68 right of 69 = **98.6%, Wilson 90% lower bound 0.941** (bar 0.90 MET).
+- decided: 68 right of 69 = **98.6%, Wilson 90% lower bound 0.938** (bar 0.90 MET).
 - cannot tell counted wrong: 68 of 70, lower bound 0.917 (MET). If the 菜園 proposal is counted right: 69 of 69, 0.961.
 **Yield:** 70 proposals on 1,140 clips = 6.1 per 100 clips, 68 correct fixes = 6.0 per 100 clips.
 **Fast d = 0 path on the same clips (12.72):** 70 proposals, 65 identical to the slow path; the 5 slow-only winners (rank 11-13 by count, outside the top-10 cut) were all right, the 5 fast-only were all right. The fast path scores the same: 68 right of 69 decided. So the one audio check covers both; K = 10 loses fixes (5 here), K = 15 would have kept them.
