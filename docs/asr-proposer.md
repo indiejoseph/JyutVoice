@@ -664,3 +664,25 @@ Distances of the 11 recovered targets' noisy syllable: 0.1, 0.25, 0.26, 0.35, 0.
 **Reading:** the tolerance recovers 11 more items, 25 -> 36 of 54 (46% -> 67%, the weak-gold ceiling for this lexicon is about 33 + the PMI-cut and edge-cut items), but **none of the recovered targets ranks first**: rank 1 stays 20, because the noisy candidate has a larger sound distance than the exact ones; top 5 goes 25 -> 29 at bound 0.7. The judges (second stage) must therefore see the top 20, not the top 1, and the pool at bound 0.5 (median 7, p90 26) is workable for a judge step, at 1.0 (median 26) it begins to cost. The two items with distance 1.0 are the 眼/ngaan and 私/zit cases (garbled syllables). **Bound choice for the next step: 0.5** (32 of 54 in pool, 31 in the top 20; p90 pool 26). Remaining misses at bound 0.5: 22 of 54, 16 of them have no right string in the corpus (outside lexicon needed), the rest 8-9 are two-or-more-syllable errors or items cut by PMI/edge (所謂仁, 八月嘅).
 **Not done:** the written-form guard (12.88), PMI / count as a ranking feature (rank is by sound only), a fresh set (all numbers are dev numbers on the weak labels that were also used for the diagnosis in 12.90: **this is not an independent test**), judges, full-dataset pass.
 **Next:** (a) build the guard and the ranking, then a full-dataset candidate pass restricted to BiQwen2 spans, CPU only, to count how many clips get candidates and how many survive the guard; (b) run the judges on the survivors of a sample, and audit by audio on a pre-registered fresh set before anything is proposed to the maintainer for review; (c) decide on the outside lexicon for the 16 items with no corpus string.
+
+### 12.92 Written-form guard and count ranking: both fail as simple rules; candidate pressure before judges is high (2026-12-25; dev measurement, nothing proposed)
+`v104_namelane/match3.py`, log `match3.log`. Same lexicon and one-syllable index (bound on the noisy syllable 0.5; the 54 evaluable gold items; 32 targets in the pool). A candidate replaces the window `o` (the text it overlaps) by the lexicon string `w`; counts come from the full 28.7M lexicon (a string absent from it counts 1).
+**Ranking** (score = sound distance - beta ln((c(w)+1)/(c(o)+1)); target found / rank 1 / top 5 / top 20):
+| beta | found | rank 1 | top 5 | top 20 |
+|---|---|---|---|---|
+| 0 (sound only) | 32 | 20 | 27 | 31 |
+| 0.05 | 32 | 17 | 30 | 31 |
+| 0.10 | 32 | 16 | 29 | 32 |
+| 0.20 | 32 | 15 | 29 | 31 |
+The count ratio moves a few targets into the top 5 and costs rank 1; no clear gain. **Keep sound distance as the main rank; do not rely on counts.**
+**Written-form guard** (abstain when the text being replaced is itself a frequent string):
+| rule | targets kept (of 32) | rank 1 / top 5 | pool median / p90 |
+|---|---|---|---|
+| none | 32 | 20 / 27 | 7 / 26 |
+| c(o) < c(w) | 23 | 13 / 20 | 3 / 10 |
+| c(o) < c(w) and c(o) <= 5 | 12 | 5 / 10 | 2 / 8 |
+| c(o) <= 2 | 9 | 3 / 7 | 2 / 8 |
+**The simple guard removes more true fixes than it should:** 28% to 72% of the targets fall out, because the written form of a real error is often itself a repeated string (the dataset repeats its own ASR errors, 12.42) and the minimal window `o` contains correct neighbours. It is not usable as a gate in this form (it may still work as a flag on the review page).
+**Candidate pressure on probably-clean text:** of the 300 sampled clips, 242 were not flagged by the text raters; 85 of them have a BiQwen2 span (107 spans). At bound 0.5 **78 of those 85 clips (92%) have at least one candidate** with no guard, 66 with c(o) < c(w), 55 with c(o) < c(w) and c(o) <= 5, 52 with c(o) <= 2. Examples of the top candidate: 同校女>銅啊鋁, 型呀>營牙, 繩纜>星艦, 東麥>動物, 脹欲>張玉, 大寶嗰>拉斯哥. Most look like noise, and **the strings themselves occur in at least two recordings of the dataset: the lexicon contains repeated ASR errors as well as names**, so counts and cohesion cannot separate them.
+**Reading:** the candidate stage (41% -> 59% of weak gold found at bound 0.5, 12.91) has essentially no precision of its own: the precision has to come from the later gates, as in the d = 0 lane (edited-region BiQwen2 pn < 0.5, meaning judge Clef at p >= 0.9, second judge >= 0.7, 12.77). Whether they remove the noise AND keep the 32 targets is now the question; it is unmeasured. The risk is the one seen at 12.41: the judges have no entity knowledge, so true names with an unfamiliar form may be rejected.
+**Next:** a dev run of the existing gate and judge stack on (a) the 32 gold candidates (target plus its competitors) and (b) the candidates of the 85 clean-ish clips, counting how many gold targets survive and how many clean clips still get a proposal (about 300 judge calls each way; two endpoints at about 2.3 calls/s in total, minutes). Only if the survivors on clean clips are near zero and most targets survive is a full-dataset pass worth running; then the pre-registered audio audit.
