@@ -1,6 +1,6 @@
 # Phone-conditioned decision model (multitask BiQwen2) — design
 
-Status 2026-12-25: design + synthetic generator built, pilot data running. Nothing trained.
+Status 2026-12-26: first full run trained and evaluated (section 9). Choice head does not beat BiQwen2's own prior on the real verdicts; the sound head works.
 
 ## 1. Goal
 
@@ -59,3 +59,17 @@ Mix per batch about 50% head-A replay, 50% head-B (60% synthetic, 25% real pairs
 
 - `tmp/ws_group_detect/v108_pd/gen_pd.py` (usage `python gen_pd.py N_CLIPS SEED OUT.jsonl`; builds the lexicon indices in about 100 s; needs about 20 GB, run under `systemd-run --user --scope -p MemoryMax=30G`). Pilots: `pilot_400.jsonl`, `pilot_600.jsonl` (866 rows; 424 single-character, 442 multi-character; 5–8 options; original most frequent in 53%; a homophone negative in 87%; lexicon negative in 29%). `pilot_50k.jsonl` (seed 11, 36,000 clips) is being generated in the background (log `gen_50k.log`).
 - Not built yet: the training script (head B on BiQwen2), the replay loader, the evaluation script over `jev_eval/set.json`.
+
+## 9. First full run (2026-12-26): results
+
+Setup actually used (differs from the plan above in places): `tmp/ws_group_detect/v108_pd/train_pd.py` on winrex2 GPU 2 (`~/projects/jev/pd`, checkpoint `out_pd2/ckpt`, heads in `heads.pt`), 800 steps, 3 tasks per step (choice head B, typo head A replay with KL to the cached initial logits, sound head C), 10,778 s, peak 12.1 GB. Data: B = 36,018 rows (27,018 character-balanced synthetic with real-word negatives only and a 50/50 frequency balance, 6,000 real v47 lane-A fixes, 3,000 decision v3), A = 20,000 replay rows, C = 98,891 windows. Generator v2 (`gen_pd2.py`) is per-character quota based: 102,955 rows, 4,303 of 4,311 target characters at 30 correct-option examples. **Frequency shortcut found and fixed:** with the quota the original was the most frequent option in only 22.7% of rows (rare characters have commoner homophones), so a "pick the rarer one" shortcut was possible; the B set is rebalanced to 50.0%. Sound head: Qwen tokens are not characters (55% one token, 35% inside a multi-character token such as 政府, 10% split into byte tokens such as 嘅 and 哋), so head C reads each character from its token plus an embedding of its position in the token.
+
+| Check | Result |
+|---|---|
+| Head A drift (mean abs change of p on 20,000 replay rows) | 0.006 (old head intact) |
+| Sound head, dev windows (36,510 tokens), syllable / tone accuracy vs heard | 86.6% / 77.9%; chars seen >= 50x: 86.7% / 78.2%; 10-49x: 85.0% / 55.9%; < 10x: 33% (only 21 tokens, too few); 0.2% at step 0, 81% at step 200, 86.4% at step 600 (still creeping up) |
+| Choice head, synthetic real-word dev (1,148 rows), top-1 | 0.956 (BiQwen2 prior alone 0.944 / 0.963 on the earlier dev set: no headroom) |
+| **Verdict test, 428 audited proposals (393 right, 35 not right), AUC of s(proposal) - s(original)** | **0.757 (BiQwen2 prior alone, untrained: 0.788)**; tone40 0.874 (0.863), tail 0.794 (0.776), name105 0.779 (0.795), name106 0.534 (0.673), name107 0.578 (0.545) |
+
+**Reading.** The multitask machinery works (one backbone, old head intact, sound head learns character sounds). The choice head adds nothing measurable on the real verdicts: 0.757 against 0.788 is inside the noise of 35 negatives, and the name-lane groups stay near chance, as for every judge so far. Two reasons it cannot be tested better with the current labels: (1) of the 35 not-right verdicts, 25 are cases where the written text was also wrong, so preferring the proposal over the original is arguably correct there; only 10 are clean "text was right" negatives; (2) the synthetic corruptions are sound-near strings, while the real failures are written-form choices and rare names that sound identical (堂/幢, 頭炷香), which the training data does not contain. The sound head does not help those either: the confusions are same-sound by construction.
+
