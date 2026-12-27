@@ -7,12 +7,12 @@
 # S1 features (mel, mu = flow-encoder decoder_h, x-vector) of a subset of speech-dataset-final on one H100 MIG slice (1g.12gb, 4 cores): scripts/featurize_s1_rows.py. Several of these jobs fill ONE cache
 # (claims by mkdir), submit as many as you like:   pjsub -x NAME=ds,MAXU=0 scripts/genkai/s1_featurize.sh      (pjsub -x takes commas between variables, no spaces)
 #   NAME   part prefix (default s1ds)         MAXU  only the first N units, 0 = all (benchmark: 8)       WORKERS  default 4
-#   SEL    id list (default $ZR/s1/ids_cap4.txt)   SRC  shard glob (default final_v32/*.parquet)         OUT  cache dir (default $ZR/s1/cache_$NAME-less: $ZR/s1/cache)
+#   SEL    id list (default $ZR/s1/ids_cap4.txt)   SRC  shard glob (default final_v48/*.parquet)         OUT  cache dir (default $ZR/s1/cache_$NAME-less: $ZR/s1/cache)
 . $HOME/jc/projects/jyutvoice-zjg/code/scripts/genkai/zjg_env.sh
 export PATH=$PATH:$HOME/jc/ffmpeg-master-latest-linux64-gpl-shared/bin
 NAME=${NAME:-s1ds}; MAXU=${MAXU:-0}; WORKERS=${WORKERS:-4}
 SEL=${SEL:-$ZR/s1/ids_cap4.txt}
-SRC=${SRC:-$HOME/jc/projects/speech-dataset-final/diar_run/final_v32/*.parquet}
+SRC=${SRC:-$HOME/jc/projects/speech-dataset-final/diar_run/final_v48/*.parquet}
 OUT=${OUT:-$ZR/s1/cache}
 export JV_ROOT=$ZR/code
 mkdir -p $OUT $ZR/s1/claims_$NAME

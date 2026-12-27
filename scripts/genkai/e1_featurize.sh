@@ -4,7 +4,7 @@
 #PJM -L gpu=1
 #PJM -j
 #PJM -N e37Feat
-# Featurize missing Set E final_v37 clips on Genkai H100 MIG slices (parallel via atomic mkdir claims).
+# Featurize missing Set E final_v48 clips on Genkai H100 MIG slices (parallel via atomic mkdir claims).
 set -eu
 
 export SE=${SE:-$HOME/jc/projects/jyutvoice-20261202}
@@ -18,7 +18,7 @@ export PATH=$PATH:$HOME/jc/ffmpeg-master-latest-linux64-gpl-shared/bin
 NAME=${NAME:-e37}
 WORKERS=${WORKERS:-4}
 SEL=${SEL:-$SE/data/v37_need_featurize.txt}
-SRC=${SRC:-$HOME/jc/projects/speech-dataset-final/diar_run/final_v37/*.parquet}
+SRC=${SRC:-$HOME/jc/projects/speech-dataset-final/diar_run/final_v48/*.parquet}
 OUT=${OUT:-$SE/s1_new}
 mkdir -p "$OUT" "$SE/claims_$NAME"
 

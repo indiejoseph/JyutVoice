@@ -5,7 +5,7 @@
 #PJM -L elapse=3:00:00
 #PJM -j
 #PJM -N e37CPU
-# Featurize missing Set E final_v37 clips on Genkai a-batch CPU nodes (zero GPU queue wait;
+# Featurize missing Set E final_v48 clips on Genkai a-batch CPU nodes (zero GPU queue wait;
 # cooperates atomically via --claim-dir with GPU featurization jobs).
 set -eu
 
@@ -21,7 +21,7 @@ export PATH=$PATH:$HOME/jc/ffmpeg-master-latest-linux64-gpl-shared/bin
 NAME=${NAME:-e37}
 WORKERS=${WORKERS:-32}
 SEL=${SEL:-$SE/data/v37_need_featurize.txt}
-SRC=${SRC:-$HOME/jc/projects/speech-dataset-final/diar_run/final_v37/*.parquet}
+SRC=${SRC:-$HOME/jc/projects/speech-dataset-final/diar_run/final_v48/*.parquet}
 OUT=${OUT:-$SE/s1_new}
 mkdir -p "$OUT" "$SE/claims_$NAME"
 
